@@ -1180,7 +1180,12 @@ fn add_file<W: Write + std::io::Seek>(
         return Ok(());
     }
     let Ok(bytes) = fs::read(src) else { return Ok(()) };
-    let opts = if is_precompressed(name) { opts.compression_method(zip::CompressionMethod::Stored) } else { opts };
+    let opts = if is_precompressed(name) {
+        opts.compression_method(zip::CompressionMethod::Stored)
+            .compression_level(None)
+    } else {
+        opts
+    };
     zip.start_file(name, opts)?;
     zip.write_all(&bytes)?;
     Ok(())
@@ -5364,5 +5369,31 @@ mod tests {
         assert_eq!(after_bundle.len(), 3, "the bundle must not add a copy: {after_bundle:?}");
         assert!(downgrade_blocked, "an older bundled copy replaced a newer local one");
         assert_eq!(remote_uses, vec![canon]);
+    }
+
+    #[test]
+    fn add_file_handles_stored_and_deflated_with_level_1() {
+        let tmp = std::env::temp_dir().join(format!("hir-zip-lvl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let json_p = tmp.join("Preferences");
+        let ldb_p = tmp.join("000001.ldb");
+        std::fs::write(&json_p, b"{\"ok\":true}").unwrap();
+        std::fs::write(&ldb_p, b"snappy-bytes").unwrap();
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(1));
+            add_file(&mut zip, &json_p, "user-data/Default/Preferences", opts).unwrap();
+            add_file(&mut zip, &ldb_p, "user-data/Default/Local Storage/leveldb/000001.ldb", opts).unwrap();
+            zip.finish().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(buf.into_inner())).unwrap();
+        assert_eq!(archive.len(), 2);
+        assert_eq!(archive.by_name("user-data/Default/Preferences").unwrap().compression(), zip::CompressionMethod::Deflated);
+        assert_eq!(archive.by_name("user-data/Default/Local Storage/leveldb/000001.ldb").unwrap().compression(), zip::CompressionMethod::Stored);
     }
 }

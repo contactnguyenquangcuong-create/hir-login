@@ -782,9 +782,14 @@ fn strip_bundle_junk(body: &[u8]) -> Option<Vec<u8>> {
             if f.is_dir() || is_junk(&name, f.size()) {
                 continue;
             }
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(f.compression())
-                .compression_level(Some(1));
+            let opts = if f.compression() == zip::CompressionMethod::Deflated {
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .compression_level(Some(1))
+            } else {
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(f.compression())
+            };
             let mut buf = Vec::with_capacity(f.size() as usize);
             if f.read_to_end(&mut buf).is_err() {
                 continue;
@@ -2545,5 +2550,30 @@ mod permission_tests {
         let _ = stop();
         crate::store::set_data_root(None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strip_bundle_junk_preserves_stored_and_deflated_entries() {
+        let mut raw = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut raw);
+            let def = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(1));
+            let sto = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("profile.json", def).unwrap();
+            z.write_all(b"{}").unwrap();
+            z.start_file("user-data/Default/Local Storage/leveldb/000001.ldb", sto).unwrap();
+            z.write_all(b"leveldb").unwrap();
+            z.start_file("user-data/Default/Cache/data_0", def).unwrap();
+            z.write_all(b"junk").unwrap();
+            z.finish().unwrap();
+        }
+        let cleaned = strip_bundle_junk(&raw.into_inner()).expect("should strip Cache/data_0");
+        let mut zin = zip::ZipArchive::new(std::io::Cursor::new(cleaned)).unwrap();
+        assert_eq!(zin.len(), 2);
+        assert!(zin.by_name("profile.json").is_ok());
+        assert!(zin.by_name("user-data/Default/Local Storage/leveldb/000001.ldb").is_ok());
     }
 }
