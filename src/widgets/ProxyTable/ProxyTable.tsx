@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { Checkbox, Pagination } from "@proxyshard/shardx-ui-kit";
+import { Checkbox } from "@proxyshard/shardx-ui-kit";
 import { RouteIcon } from "../../shared/icons";
-import { SelectAllStrip } from "../../shared/ui";
+import { SelectAllStrip, TableFooter, loadPageSize, savePageSize } from "../../shared/ui";
 import { useContextMenu } from "../../shared/hooks/useContextMenu";
 import { useT } from "../../shared/i18n";
 import { useProxy, useFilteredProxies, useProfileCountByProxy } from "../../entities/proxy";
 import { NewProxyButton } from "../../features/manage-proxies";
 import { ProxyRow } from "./ProxyRow";
 
-const PROXY_PAGE_SIZE = 20;
+const PROXY_PAGE_SIZE_KEY = "hirlogin.proxyTable.pageSize";
 
 export function ProxyTable() {
   const t = useT();
@@ -22,15 +22,21 @@ export function ProxyTable() {
   const ctx = useContextMenu();
 
   const [proxyPage, setProxyPage] = useState(1);
-  const proxyPageCount = Math.max(1, Math.ceil(filteredProxies.length / PROXY_PAGE_SIZE));
+  const [proxyPageSize, setProxyPageSize] = useState(() => loadPageSize(PROXY_PAGE_SIZE_KEY, 20));
+  const proxyPageCount = Math.max(1, Math.ceil(filteredProxies.length / proxyPageSize));
+  const changeProxyPageSize = (size: number) => {
+    setProxyPageSize(size);
+    savePageSize(PROXY_PAGE_SIZE_KEY, size);
+    setProxyPage(1);
+  };
   useEffect(() => {
     if (proxyPage > proxyPageCount) setProxyPage(proxyPageCount);
   }, [proxyPageCount, proxyPage]);
   // Reset to page 1 when the search narrows the list to fewer pages.
   useEffect(() => { setProxyPage(1); }, [search]);
   const pagedProxies = useMemo(
-    () => filteredProxies.slice((proxyPage - 1) * PROXY_PAGE_SIZE, proxyPage * PROXY_PAGE_SIZE),
-    [filteredProxies, proxyPage],
+    () => filteredProxies.slice((proxyPage - 1) * proxyPageSize, proxyPage * proxyPageSize),
+    [filteredProxies, proxyPage, proxyPageSize],
   );
 
   const allPageSelected = pagedProxies.length > 0 && pagedProxies.every((p) => proxySel.has(p.id));
@@ -92,18 +98,16 @@ export function ProxyTable() {
             </div>
           </div>
         )}
+        <TableFooter
+          page={proxyPage}
+          pageSize={proxyPageSize}
+          total={filteredProxies.length}
+          selected={selectedInList}
+          onPageChange={setProxyPage}
+          onPageSizeChange={changeProxyPageSize}
+          onSelectAll={() => selectProxy(true, filteredProxies)}
+        />
       </div>
-      {proxyPageCount > 1 && (
-        <div className="flex items-center justify-center py-3 pb-1">
-          <Pagination
-            page={proxyPage}
-            totalPages={proxyPageCount}
-            asLinks={false}
-            onPageChange={setProxyPage}
-            infoLabel={(p, total) => t("proxyTable.pageInfo", { page: p, total, count: totalProxies })}
-          />
-        </div>
-      )}
       {ctx.node}
     </>
   );

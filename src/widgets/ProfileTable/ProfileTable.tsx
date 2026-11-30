@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Checkbox, Pagination } from "@proxyshard/shardx-ui-kit";
+import { Checkbox } from "@proxyshard/shardx-ui-kit";
 import { ShardLogo } from "../../shared/icons";
-import { SelectAllStrip } from "../../shared/ui";
+import { SelectAllStrip, TableFooter, loadPageSize, savePageSize } from "../../shared/ui";
 import { useT } from "../../shared/i18n";
 import { useContextMenu } from "../../shared/hooks/useContextMenu";
 import {
@@ -19,7 +19,7 @@ import {
 } from "../../features/manage-profiles";
 import { ProfileRow } from "./ProfileRow";
 
-const PAGE_SIZE = 20;
+const PAGE_SIZE_KEY = "hirlogin.profileTable.pageSize";
 
 /** A column title that sorts: click for the order, again for the reverse, a third time to clear.
  *  The arrow shows the order in force (up = small/old/A first, down = big/new/Z first). */
@@ -63,13 +63,19 @@ export function ProfileTable() {
 
   // Pagination of the (filtered) profile list.
   const [page, setPage] = useState(1);
-  const pageCount = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
+  const [pageSize, setPageSize] = useState(() => loadPageSize(PAGE_SIZE_KEY, 20));
+  const pageCount = Math.max(1, Math.ceil(visible.length / pageSize));
+  const changePageSize = (size: number) => {
+    setPageSize(size);
+    savePageSize(PAGE_SIZE_KEY, size);
+    setPage(1);
+  };
   // Reset to page 1 when the filter changes; clamp if the list shrank.
   useEffect(() => { setPage(1); }, [folder, search]);
   useEffect(() => { if (page > pageCount) setPage(pageCount); }, [pageCount, page]);
   const paged = useMemo(
-    () => visible.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
-    [visible, page],
+    () => visible.slice((page - 1) * pageSize, page * pageSize),
+    [visible, page, pageSize],
   );
 
   // Re-render every second so the uptime label ticks without re-fetching the
@@ -169,18 +175,18 @@ export function ProfileTable() {
             </div>
           </div>
         )}
-      </div>
-      {pageCount > 1 && !editing && (
-        <div className="flex items-center justify-center py-3 pb-1">
-          <Pagination
+        {!editing && (
+          <TableFooter
             page={page}
-            totalPages={pageCount}
-            asLinks={false}
+            pageSize={pageSize}
+            total={visible.length}
+            selected={selectedInList}
             onPageChange={setPage}
-            infoLabel={(p, total) => t("profileTable.pageInfo", { page: p, total, count: visible.length })}
+            onPageSizeChange={changePageSize}
+            onSelectAll={() => selectProfiles(true, visible)}
           />
-        </div>
-      )}
+        )}
+      </div>
       {ctx.node}
     </>
   );

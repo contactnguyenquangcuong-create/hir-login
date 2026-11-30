@@ -745,6 +745,61 @@ async fn get_bundle(
     }
 }
 
+/// Strips rebuildable browser cache/junk entries from an incoming bundle zip so the server
+/// never stores or redistributes bloat (even from older clients). Fast-path scans entry names
+/// first and returns `None` (zero re-compression cost) when the bundle is already clean.
+fn strip_bundle_junk(body: &[u8]) -> Option<Vec<u8>> {
+    use std::io::{Cursor, Read, Write};
+    let mut zin = zip::ZipArchive::new(Cursor::new(body)).ok()?;
+    let is_junk = |name: &str, size: u64| -> bool {
+        if !name.starts_with("user-data/") {
+            return false;
+        }
+        if crate::cloud_sync::is_sync_junk(name) {
+            return true;
+        }
+        let lower = name.to_ascii_lowercase();
+        lower.contains(".indexeddb.blob/") && size > crate::cloud_sync::MAX_INDEXEDDB_BLOB_BYTES
+    };
+    let mut has_junk = false;
+    for i in 0..zin.len() {
+        if let Ok(f) = zin.by_index(i) {
+            if !f.is_dir() && is_junk(f.name(), f.size()) {
+                has_junk = true;
+                break;
+            }
+        }
+    }
+    if !has_junk {
+        return None;
+    }
+    let mut out = Cursor::new(Vec::with_capacity(body.len()));
+    {
+        let mut zout = zip::ZipWriter::new(&mut out);
+        for i in 0..zin.len() {
+            let Ok(mut f) = zin.by_index(i) else { continue };
+            let name = f.name().to_string();
+            if f.is_dir() || is_junk(&name, f.size()) {
+                continue;
+            }
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(f.compression())
+                .compression_level(Some(1));
+            let mut buf = Vec::with_capacity(f.size() as usize);
+            if f.read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            if zout.start_file(name, opts).is_err() || zout.write_all(&buf).is_err() {
+                return None;
+            }
+        }
+        if zout.finish().is_err() {
+            return None;
+        }
+    }
+    Some(out.into_inner())
+}
+
 async fn put_bundle(
     headers: HeaderMap,
     axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
@@ -824,8 +879,12 @@ async fn put_bundle(
     if !new_folder.is_empty() {
         let _g = acl_lock();
         let mut acl = load_acl();
-        acl.claim_folder(&new_folder, &who);
-        let _ = save_acl(&acl);
+        // Avoid an unnecessary fsync (`save_acl`) on the server HDD on every single upload
+        // when this folder is already owned.
+        if !acl.owners.contains_key(&new_folder) {
+            acl.claim_folder(&new_folder, &who);
+            let _ = save_acl(&acl);
+        }
     }
     let locks_path = match locks_path() { Ok(p) => p, Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error":e.to_string()}))).into_response() };
     let holds_lock = |locks: &Value| {
@@ -845,12 +904,21 @@ async fn put_bundle(
     let tmp = dir.join(format!("{id}.zip.tmp-{}", uuid::Uuid::new_v4().simple()));
     let written = {
         let (tmp, body) = (tmp.clone(), body.clone());
-        tokio::task::spawn_blocking(move || write_durable(&tmp, &body)).await
+        tokio::task::spawn_blocking(move || -> Result<usize, std::io::Error> {
+            let cleaned = strip_bundle_junk(&body);
+            let data: &[u8] = cleaned.as_deref().unwrap_or(&body);
+            write_durable(&tmp, data)?;
+            Ok(data.len())
+        })
+        .await
     };
-    if let Err(e) = written.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())) {
-        let _ = std::fs::remove_file(&tmp);
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error":e}))).into_response();
-    }
+    let stored_size = match written.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error":e}))).into_response();
+        }
+    };
     let done: Result<(), Response> = (|| {
         let _g = store_lock();
         let mut locks = load_json(&locks_path, json!({}));
@@ -860,7 +928,7 @@ async fn put_bundle(
         // ISO 8601 UTC, to the millisecond and strictly after this profile's previous version.
         let prev_ms = meta.get(&id).and_then(|m| m.get("verMs")).and_then(|v| v.as_u64()).unwrap_or(0);
         let (now_iso, ver_ms) = next_version(prev_ms);
-        meta.insert(id.clone(), json!({"updatedAt": now_iso, "verMs": ver_ms, "updatedBy": holder, "sizeBytes": body.len(), "folder": new_folder, "sig": new_sig, "sig_np": new_sig_np}));
+        meta.insert(id.clone(), json!({"updatedAt": now_iso, "verMs": ver_ms, "updatedBy": holder, "sizeBytes": stored_size, "folder": new_folder, "sig": new_sig, "sig_np": new_sig_np}));
         let _ = save_meta(&meta);
         // refresh lock TTL
         if let Some(map) = locks.as_object_mut() {

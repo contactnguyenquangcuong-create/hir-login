@@ -131,6 +131,64 @@ pub fn status() -> (bool, bool, Option<String>) {
     (installed, connected, ip)
 }
 
+/// Starts Tailscale's interactive sign-in flow (`tailscale up --reset`) when this machine is
+/// installed but not logged into a tailnet yet. Returns `(connected, ip, login_url)` without
+/// blocking for the full browser sign-in so the UI can open the URL (if printed) and poll status.
+pub fn login_interactive() -> anyhow::Result<(bool, Option<String>, Option<String>)> {
+    if let Some(ip) = tailscale_ip() {
+        return Ok((true, Some(ip), None));
+    }
+    let bin = tailscale_bin()
+        .ok_or_else(|| anyhow::anyhow!("chưa cài Tailscale — tải tại https://tailscale.com/download"))?;
+    #[cfg(target_os = "macos")]
+    {
+        if is_app_bundle(&bin) {
+            let _ = cmd("open").args(["-a", "Tailscale"]).status();
+            return Ok((false, None, None));
+        }
+    }
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut child = cmd(&bin)
+        .args(["up", "--reset", "--timeout=5s"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("không mở được đăng nhập Tailscale: {e}"))?;
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let spawn_reader = |pipe: Option<Box<dyn std::io::Read + Send>>, tx: std::sync::mpsc::Sender<String>| {
+        if let Some(p) = pipe {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(p);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(pos) = line.find("https://") {
+                        let url: String = line[pos..]
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ')')
+                            .collect();
+                        if !url.is_empty() {
+                            let _ = tx.send(url);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    };
+    spawn_reader(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), tx.clone());
+    spawn_reader(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), tx);
+
+    let url = rx.recv_timeout(std::time::Duration::from_secs(4)).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Some(ip) = tailscale_ip() {
+        return Ok((true, Some(ip), None));
+    }
+    Ok((false, None, url))
+}
+
 /// Try to join tailnet using a reusable auth key. Returns Ok(()) on success or already connected.
 pub fn join_with_auth_key(auth_key: &str) -> anyhow::Result<()> {
     if is_connected() {
@@ -443,18 +501,250 @@ fn extract_message(body: &str) -> Option<String> {
 }
 
 async fn oauth_token(client: &reqwest::Client, client_id: &str, client_secret: &str) -> anyhow::Result<String> {
-    if client_id.trim().is_empty() || client_secret.trim().is_empty() {
-        anyhow::bail!("chưa cấu hình OAuth Client (Client ID/Secret)");
+    let cid = client_id.trim();
+    let sec = client_secret.trim();
+    // Direct Tailscale API Access Token (`tskey-api-...`): accepted straight as Bearer token,
+    // needs no Client ID and carries full policy_file + auth_keys permissions to auto-setup ACL.
+    if sec.starts_with("tskey-api-") {
+        return Ok(sec.to_string());
+    }
+    if cid.starts_with("tskey-api-") {
+        return Ok(cid.to_string());
+    }
+    if cid.is_empty() || sec.is_empty() {
+        anyhow::bail!("chưa cấu hình Tailscale API Key hoặc OAuth Client (Client ID/Secret)");
     }
     let resp = client
         .post("https://api.tailscale.com/api/v2/oauth/token")
-        .form(&[("grant_type", "client_credentials"), ("client_id", client_id), ("client_secret", client_secret)])
+        .form(&[("grant_type", "client_credentials"), ("client_id", cid), ("client_secret", sec)])
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("không gọi được Tailscale: {e}"))?;
     let resp = ok_body(resp).await.map_err(|e| anyhow::anyhow!("Tailscale từ chối Client ID/Secret — {e}"))?;
     let tok: TokenResp = resp.json().await.map_err(|e| anyhow::anyhow!("phản hồi lấy access token không đọc được: {e}"))?;
     Ok(tok.access_token)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AclSyncOutcome {
+    /// "updated" | "already_ok" | "no_permission"
+    pub status: String,
+    pub tag: String,
+    pub message: String,
+}
+
+/// Pure JSON patcher for Tailscale's tailnet policy file (`GET/POST /api/v2/tailnet/-/acl`).
+/// Ensures `tag` is declared in `tagOwners` and members with `tag` can reach `tcp:{port}` on any
+/// server in the tailnet (upgrading any old single-IP rule so switching server PCs never breaks
+/// member connections again). Returns `true` if `policy` was modified.
+pub fn patch_acl_policy(policy: &mut serde_json::Value, raw_tag: &str, port: u16) -> bool {
+    let tag = normalize_tag(raw_tag);
+    let port = if port == 0 { 8787 } else { port };
+    let Some(root) = policy.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    // 1) Ensure `tagOwners` contains `tag` (matching case-insensitively so an existing
+    //    `tag:HirGroup` is kept rather than duplicated).
+    let owners = root
+        .entry("tagOwners")
+        .or_insert_with(|| serde_json::json!({}));
+    if !owners.is_object() {
+        *owners = serde_json::json!({});
+        changed = true;
+    }
+    let effective_tag = if let Some(obj) = owners.as_object_mut() {
+        if let Some(existing) = obj.keys().find(|k| k.eq_ignore_ascii_case(&tag)).cloned() {
+            existing
+        } else {
+            obj.insert(tag.clone(), serde_json::json!(["autogroup:admin"]));
+            changed = true;
+            tag.clone()
+        }
+    } else {
+        tag.clone()
+    };
+
+    let tcp_spec = format!("tcp:{port}");
+    let has_legacy_acls = root.get("acls").and_then(|v| v.as_array()).is_some()
+        && root.get("grants").is_none();
+
+    if has_legacy_acls {
+        let acls = root.get_mut("acls").and_then(|v| v.as_array_mut()).unwrap();
+        let dst_need = format!("*:{port}");
+        let mut covered = false;
+        for rule in acls.iter_mut() {
+            let Some(obj) = rule.as_object_mut() else { continue };
+            let src_has = obj
+                .get("src")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&effective_tag) || s == "*")))
+                .unwrap_or(false);
+            if !src_has {
+                continue;
+            }
+            let dst_has = obj
+                .get("dst")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str().is_some_and(|s| s == "*:*" || s == dst_need)))
+                .unwrap_or(false);
+            if dst_has {
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            acls.push(serde_json::json!({
+                "action": "accept",
+                "src": [effective_tag],
+                "dst": [dst_need],
+            }));
+            changed = true;
+        }
+        return changed;
+    }
+
+    // 2) Modern `grants`: keep admin/owner full access and allow `effective_tag` -> `*` on `tcp:{port}`.
+    let grants = root
+        .entry("grants")
+        .or_insert_with(|| serde_json::json!([]));
+    if !grants.is_array() {
+        *grants = serde_json::json!([]);
+        changed = true;
+    }
+    let arr = grants.as_array_mut().unwrap();
+    if arr.is_empty() {
+        arr.push(serde_json::json!({
+            "src": ["autogroup:member"],
+            "dst": ["*"],
+            "ip": ["*"],
+        }));
+        changed = true;
+    }
+
+    let mut covered = false;
+    for rule in arr.iter_mut() {
+        let Some(obj) = rule.as_object_mut() else { continue };
+        let src_has = obj
+            .get("src")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&effective_tag))))
+            .unwrap_or(false);
+        if !src_has {
+            continue;
+        }
+        let ip_has = obj
+            .get("ip")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str().is_some_and(|s| s == "*" || s == "tcp:*" || s.eq_ignore_ascii_case(&tcp_spec))))
+            .unwrap_or(false);
+        if !ip_has {
+            continue;
+        }
+        let dst_all = obj
+            .get("dst")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str() == Some("*")))
+            .unwrap_or(false);
+        if dst_all {
+            covered = true;
+            break;
+        }
+        // Existing grant was locked to an older server's IP — widen to `*` on `tcp:{port}` only
+        // so moving the server to a new PC never times out members again.
+        obj.insert("dst".into(), serde_json::json!(["*"]));
+        changed = true;
+        covered = true;
+        break;
+    }
+
+    if !covered {
+        arr.push(serde_json::json!({
+            "src": [effective_tag],
+            "dst": ["*"],
+            "ip": [tcp_spec],
+        }));
+        changed = true;
+    }
+    changed
+}
+
+/// Automatically ensures the tailnet ACL declares `tag` in `tagOwners` and allows `tag` -> `tcp:{port}`.
+/// Works with a Tailscale API Access Token (`tskey-api-...`) or an OAuth Client that includes the
+/// `policy_file` write scope. If the credential lacks `policy_file` permission, returns
+/// `status: "no_permission"` cleanly instead of failing.
+pub async fn ensure_acl_ready(
+    client_id: &str,
+    client_secret: &str,
+    tag: &str,
+    port: u16,
+) -> anyhow::Result<AclSyncOutcome> {
+    let norm = normalize_tag(tag);
+    let client = http_client()?;
+    let access_token = oauth_token(&client, client_id, client_secret).await?;
+
+    let resp = client
+        .get("https://api.tailscale.com/api/v2/tailnet/-/acl")
+        .header("Accept", "application/json")
+        .bearer_auth(&access_token)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("không đọc được ACL từ Tailscale: {e}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(AclSyncOutcome {
+            status: "no_permission".into(),
+            tag: norm,
+            message: "Credential chưa có quyền sửa Policy File (ACL).".into(),
+        });
+    }
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let resp = ok_body(resp).await?;
+    let mut policy: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("không đọc được JSON ACL của Tailscale: {e}"))?;
+
+    let changed = patch_acl_policy(&mut policy, &norm, port);
+    if !changed {
+        return Ok(AclSyncOutcome {
+            status: "already_ok".into(),
+            tag: norm,
+            message: format!("ACL Tailscale đã mở sẵn cổng {port} cho thẻ."),
+        });
+    }
+
+    let mut post = client
+        .post("https://api.tailscale.com/api/v2/tailnet/-/acl")
+        .header("Accept", "application/json")
+        .bearer_auth(&access_token)
+        .json(&policy);
+    if let Some(tag_hdr) = etag {
+        post = post.header("If-Match", tag_hdr);
+    }
+    let post_resp = post
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("không lưu được ACL lên Tailscale: {e}"))?;
+    let pstatus = post_resp.status();
+    if pstatus == reqwest::StatusCode::FORBIDDEN || pstatus == reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(AclSyncOutcome {
+            status: "no_permission".into(),
+            tag: norm,
+            message: "Credential chỉ có quyền đọc ACL, chưa có quyền ghi Policy File.".into(),
+        });
+    }
+    ok_body(post_resp).await?;
+    Ok(AclSyncOutcome {
+        status: "updated".into(),
+        tag: norm,
+        message: format!("Đã tự động mở cổng {port} và khai báo thẻ trên Tailscale ACL."),
+    })
 }
 
 fn normalize_tag(tag: &str) -> String {
@@ -691,6 +981,28 @@ mod oauth_tests {
         assert_eq!(norm("hirlogin"), "tag:hirlogin");
         assert_eq!(norm(""), "tag:hirlogin");
         assert_eq!(norm("  server  "), "tag:server");
+    }
+
+    #[test]
+    fn patch_acl_adds_tag_and_widens_old_ip_grant() {
+        let mut acl = serde_json::json!({
+            "tagOwners": { "tag:HirGroup": ["autogroup:admin"] },
+            "grants": [
+                { "src": ["autogroup:member"], "dst": ["*"], "ip": ["*"] },
+                { "src": ["tag:HirGroup"], "dst": ["100.93.82.19"], "ip": ["tcp:8787"] }
+            ]
+        });
+        assert!(patch_acl_policy(&mut acl, "tag:hirgroup", 8787));
+        assert_eq!(acl["grants"][1]["dst"], serde_json::json!(["*"]));
+        // Running again is a no-op
+        assert!(!patch_acl_policy(&mut acl, "tag:hirgroup", 8787));
+
+        // Fresh empty policy gets tagOwners + member full access + tag tcp:8787
+        let mut empty = serde_json::json!({});
+        assert!(patch_acl_policy(&mut empty, "hirlogin", 8787));
+        assert_eq!(empty["tagOwners"]["tag:hirlogin"], serde_json::json!(["autogroup:admin"]));
+        assert_eq!(empty["grants"].as_array().unwrap().len(), 2);
+        assert!(!patch_acl_policy(&mut empty, "tag:hirlogin", 8787));
     }
 
     #[test]

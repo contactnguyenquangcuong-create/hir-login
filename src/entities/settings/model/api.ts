@@ -50,12 +50,14 @@ export const teamLeave = (
     keepProxies: opts?.keepProxies ?? keepAll,
   });
 export const tailscaleStatus = () => invoke<{ installed: boolean; connected: boolean; ip: string | null }>("tailscale_status");
+export const tailscaleLogin = () => invoke<{ connected: boolean; ip: string | null; url: string | null }>("tailscale_login");
+export type AclSyncOutcome = { status: "updated" | "already_ok" | "no_permission" | string; tag: string; message: string };
+export const tailscaleEnsureAcl = (port: number) => invoke<AclSyncOutcome>("tailscale_ensure_acl", { port });
 export const autostartGet = () => invoke<boolean>("autostart_get");
 export const autostartSet = (enabled: boolean) => invoke<void>("autostart_set", { enabled });
 
-/** Tailscale OAuth client (scope `auth_keys`) saved once so the app can mint its own
- *  auth keys. `has_secret` says whether one is stored without ever sending it back. */
-export const tailscaleOauthGet = () => invoke<{ client_id: string; has_secret: boolean; tag: string }>("tailscale_oauth_get");
+/** Tailscale API key or OAuth client saved once so the app can auto-configure ACL and mint auth keys. */
+export const tailscaleOauthGet = () => invoke<{ client_id: string; has_secret: boolean; is_api_key?: boolean; tag: string }>("tailscale_oauth_get");
 export const tailscaleOauthSet = (clientId: string, clientSecret: string, tag: string) =>
   invoke<void>("tailscale_oauth_set", { clientId, clientSecret, tag });
 export const tailscaleOauthClear = () => invoke<void>("tailscale_oauth_clear");

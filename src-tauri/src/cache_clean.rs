@@ -19,17 +19,57 @@ const CACHES: &[&str] = &[
     "Default/Cache",
     "Default/Code Cache",
     "Default/GPUCache",
+    "Default/DawnCache",
     "Default/DawnGraphiteCache",
     "Default/DawnWebGPUCache",
+    "Default/Media Cache",
+    "Default/Shared Dictionary",
     "Default/Service Worker/CacheStorage",
+    "Default/Service Worker/ScriptCache",
+    "Default/blob_storage",
+    "Default/VideoDecodeStats",
+    "Default/Application Cache",
+    "Default/Safe Browsing",
+    "Default/Site Characteristics Database",
+    "Default/BudgetDatabase",
+    "Default/Feature Engagement Tracker",
+    "Default/shared_proto_db",
     "GrShaderCache",
     "GraphiteDawnCache",
     "ShaderCache",
     "component_crx_cache",
+    "extensions_crx_cache",
+    "Crashpad",
+    "Safe Browsing",
+    "Crowd Deny",
+    "Subresource Filter",
+    "OptimizationHints",
+    "ZxcvbnData",
+    "MEIPreload",
+    "FirstPartySetsPreloaded",
+    "PKIMetadata",
+    "OriginTrials",
+    "TrustTokenKeyCommitments",
+    "SafetyTips",
+    "SSLErrorAssistant",
+    "FileTypePolicies",
+    "CertificateRevocation",
+    "hyphen-data",
+    "SwReporter",
+    "InterventionPolicyDatabase",
+    "DesktopSharingHub",
+    "hir-proxy-ext",
 ];
 
-/// Caches smaller than this together stay: they are what makes the next open quick.
-const KEEP_UNDER: u64 = 150_000_000;
+/// Caches smaller than this together stay so frequently reopened profiles stay warm;
+/// above this threshold (40 MB) they are trimmed automatically on close and startup.
+const KEEP_UNDER: u64 = 40_000_000;
+
+/// Removes all rebuildable browser caches and junk files immediately regardless of size
+/// (used by `slim_local` after a profile closes and uploads to the team server).
+pub fn clean_all(udd: &Path) -> u64 {
+    clean_over(udd, 0) + slim(udd)
+}
 
 /// Removes the caches of the profile in `udd` once they have grown past `KEEP_UNDER`, unless a
 /// browser has it open. Returns the bytes freed.
@@ -104,9 +144,31 @@ pub async fn sweep() {
 
 /// Chromium components kept one folder per version; the browser leaves the old ones behind.
 const VERSIONED: &[&str] = &["WidevineCdm", "WasmTtsEngine", "OnDeviceHeadSuggestModel"];
-/// Left over and never read again: copies of the profile from an older browser version, and
-/// usage-metrics files.
-const LEFTOVERS: &[&str] = &["Snapshots", "BrowserMetrics", "BrowserMetrics-spare.pma"];
+/// Left over and never read again: copies of the profile from an older browser version,
+/// usage-metrics files, crash dumps, and rebuildable prediction/telemetry DBs.
+const LEFTOVERS: &[&str] = &[
+    "Snapshots",
+    "BrowserMetrics",
+    "BrowserMetrics-spare.pma",
+    "Crashpad",
+    "Default/JumpListIcons",
+    "Default/JumpListIconsOld",
+    "Default/JumpListIconsRecentClosed",
+    "Default/JumpListIconsMostVisited",
+    "Default/Network Action Predictor",
+    "Default/Network Action Predictor-journal",
+    "Default/DIPS",
+    "Default/DIPS-wal",
+    "Default/DIPS-shm",
+    "Default/History Provider Cache",
+    "Default/DownloadMetadata",
+    "Default/Favicons-journal",
+    "Default/History-journal",
+    "Default/Local Storage/leveldb/LOG",
+    "Default/Local Storage/leveldb/LOG.old",
+    "Default/Session Storage/LOG",
+    "Default/Session Storage/LOG.old",
+];
 /// The Widevine version whose files this profile shares with the launcher's cache.
 const LINKED_MARK: &str = ".hir-widevine-linked";
 

@@ -5,13 +5,37 @@ import { toast } from "../../shared/model/toast";
 import { useT } from "../../shared/i18n";
 import { startTeamRole, useTeam } from "../../shared/model/teamRole";
 import type { Settings, RemoteProfileStatus } from "../../entities/settings";
-import { teamSyncList, teamSyncPull, teamServerStart, teamServerStop, teamServerStatus, teamServerConflict, teamSyncedElsewhere, firewallStatus, firewallGrant, type FirewallStatus, teamInviteJoin, tailscaleStatus, autostartGet, autostartSet, tailscaleOauthGet, tailscaleOauthSet, tailscaleOauthVerify, tailscaleOauthClear } from "../../entities/settings";
+import { teamSyncList, teamSyncPull, teamServerStart, teamServerStop, teamServerStatus, teamServerConflict, teamSyncedElsewhere, firewallStatus, firewallGrant, type FirewallStatus, teamInviteJoin, tailscaleStatus, tailscaleLogin, tailscaleEnsureAcl, type AclSyncOutcome, autostartGet, autostartSet, tailscaleOauthGet, tailscaleOauthSet, tailscaleOauthVerify, tailscaleOauthClear } from "../../entities/settings";
+import { clip } from "../../shared/lib/clipboard";
 import { confirmModal } from "../../shared/model/confirm";
 import { MembersPanel } from "./MembersPanel";
 import { FirstDownload } from "./FirstDownload";
 import { Section, Row, Block, Pill, Dot, Segmented } from "./ui";
 
 const ROLE_LABEL = { admin: "Quản trị", manager: "Quản lý nhóm", member: "Thành viên" } as const;
+
+function generateAdminToken(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function buildRecommendedAcl(tag: string, port: number): string {
+  const cleanTag = (tag.trim() || "tag:hirlogin").startsWith("tag:")
+    ? (tag.trim() || "tag:hirlogin")
+    : `tag:${tag.trim()}`;
+  return JSON.stringify(
+    {
+      tagOwners: { [cleanTag]: ["autogroup:admin"] },
+      grants: [
+        { src: ["autogroup:member"], dst: ["*"], ip: ["*"] },
+        { src: [cleanTag], dst: ["*"], ip: [`tcp:${port || 8787}`] },
+      ],
+    },
+    null,
+    2,
+  );
+}
 
 export function TeamTab({
   sync, onSyncChange, onSyncCommit, onDisconnect,
@@ -41,58 +65,111 @@ export function TeamTab({
   const [joinCode, setJoinCode] = useState("");
   const [joinBusy, setJoinBusy] = useState(false);
   const [tsInstalled, setTsInstalled] = useState<boolean | null>(null);
+  const [tsConnected, setTsConnected] = useState(false);
+  const [tsIp, setTsIp] = useState<string | null>(null);
+  const [tsLoggingIn, setTsLoggingIn] = useState(false);
   const [pulling, setPulling] = useState(false);
   const [autoStart, setAutoStart] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [hostExtraOpen, setHostExtraOpen] = useState(false);
   const [syncTesting, setSyncTesting] = useState(false);
   const [firstDownload, setFirstDownload] = useState(false);
   const [syncRows, setSyncRows] = useState<RemoteProfileStatus[] | null>(null);
-  const [oauth, setOauth] = useState({ clientId: "", hasSecret: false, tag: "" });
-  const [oauthEdit, setOauthEdit] = useState({ clientId: "", clientSecret: "", tag: "tag:hirlogin" });
+  const [oauth, setOauth] = useState({ clientId: "", hasSecret: false, isApiKey: false, tag: "" });
+  const [oauthMode, setOauthMode] = useState<"oauth" | "apikey">("oauth");
+  const [oauthEdit, setOauthEdit] = useState({ clientId: "", clientSecret: "", apiKey: "", tag: "tag:hirlogin" });
   const [oauthOpen, setOauthOpen] = useState(false);
   const [oauthSaving, setOauthSaving] = useState(false);
+  const [aclOutcome, setAclOutcome] = useState<AclSyncOutcome | null>(null);
+  const [aclBusy, setAclBusy] = useState(false);
   useEffect(() => {
     tailscaleOauthGet().then((o) => {
-      setOauth({ clientId: o.client_id, hasSecret: o.has_secret, tag: o.tag });
-      setOauthEdit((e) => ({ ...e, clientId: o.client_id, tag: o.tag || "tag:hirlogin" }));
+      const isApi = !!o.is_api_key;
+      setOauth({ clientId: o.client_id, hasSecret: o.has_secret, isApiKey: isApi, tag: o.tag });
+      setOauthMode(isApi ? "apikey" : "oauth");
+      setOauthEdit((e) => ({ ...e, clientId: isApi ? "" : o.client_id, tag: o.tag || "tag:hirlogin" }));
     }).catch(() => {});
   }, []);
   const oauthReady = oauth.hasSecret && !!oauth.clientId;
+  const runEnsureAcl = async (port = serverPort, silent = false) => {
+    setAclBusy(true);
+    try {
+      const res = await tailscaleEnsureAcl(port);
+      setAclOutcome(res);
+      if (!silent) {
+        if (res.status === "updated") toast.ok(res.message);
+        else if (res.status === "already_ok") toast.ok(res.message);
+        else toast.info("OAuth Client chưa có quyền Policy File — dùng nút Copy ACL chuẩn bên dưới nếu máy thành viên không vào được.");
+      }
+      return res;
+    } catch (e) {
+      if (!silent) toast.err(String(e));
+      return null;
+    } finally {
+      setAclBusy(false);
+    }
+  };
   const saveOauth = async () => {
-    if (!oauthEdit.clientId.trim() || !oauthEdit.clientSecret.trim()) { toast.err("Cần đủ Client ID và Client Secret."); return; }
+    const nextTag = oauthEdit.tag.trim() || "tag:hirlogin";
+    let cid = "";
+    let sec = "";
+    if (oauthMode === "apikey") {
+      const key = oauthEdit.apiKey.trim();
+      if (!key && !(oauth.hasSecret && oauth.isApiKey)) {
+        toast.err("Dán Tailscale API Access Token (bắt đầu bằng tskey-api-...).");
+        return;
+      }
+      if (key && !key.startsWith("tskey-api-")) {
+        toast.err("API Access Token của Tailscale phải bắt đầu bằng tskey-api-...");
+        return;
+      }
+      cid = "api-key";
+      sec = key;
+    } else {
+      cid = oauthEdit.clientId.trim();
+      sec = oauthEdit.clientSecret.trim();
+      const canKeepSecret = oauth.hasSecret && !oauth.isApiKey && cid === oauth.clientId;
+      if (!cid || (!sec && !canKeepSecret)) { toast.err("Cần đủ Client ID và Client Secret."); return; }
+    }
     setOauthSaving(true);
     try {
-      await tailscaleOauthSet(oauthEdit.clientId.trim(), oauthEdit.clientSecret.trim(), oauthEdit.tag.trim() || "tag:hirlogin");
-      setOauth({ clientId: oauthEdit.clientId.trim(), hasSecret: true, tag: oauthEdit.tag.trim() || "tag:hirlogin" });
-      setOauthEdit((e) => ({ ...e, clientSecret: "" }));
+      await tailscaleOauthSet(cid, sec, nextTag);
+      const isApi = oauthMode === "apikey";
+      setOauth({ clientId: cid, hasSecret: true, isApiKey: isApi, tag: nextTag });
+      setOauthEdit((e) => ({ ...e, clientSecret: "", apiKey: "" }));
       setOauthOpen(false);
-      toast.ok("Đã lưu OAuth Client. Từ giờ tạo Auth Key ngay trong app.");
-      // Catches exactly today's mistake: a valid Client ID/Secret from a
-      // *different* Tailscale account than this one — it still mints real
-      // keys, they just join whoever uses them to a network this machine
-      // can't reach, which otherwise only shows up when someone's join fails.
+      // Automatically patch Tailscale ACL (`tagOwners` + `tcp:{serverPort}`) when credential allows it.
+      const acl = await runEnsureAcl(serverPort, true);
+      if (acl?.status === "updated") {
+        toast.ok(`Đã lưu & tự động mở cổng ${serverPort} + khai báo thẻ trên Tailscale ACL! Giờ chỉ cần tạo mã cho nhân sự.`);
+      } else if (acl?.status === "already_ok") {
+        toast.ok(`Đã lưu & xác nhận Tailscale ACL đã mở sẵn cổng ${serverPort}.`);
+      } else {
+        toast.ok("Đã lưu cấu hình Tailscale. Từ giờ mỗi mã nhân sự tự kèm quyền vào mạng.");
+      }
       try {
         const matches = await tailscaleOauthVerify();
         if (matches === false) {
-          toast.err("OAuth Client này thuộc một tài khoản Tailscale khác với máy này — mã mời tạo ra sẽ đưa nhân sự vào nhầm mạng, không tới được máy chủ. Vào console.tailscale.com bằng đúng tài khoản máy này đang dùng để tạo OAuth Client khác.");
+          toast.err("Key/OAuth này thuộc một tài khoản Tailscale khác với máy chủ — mã mời tạo ra sẽ đưa nhân sự vào nhầm mạng. Hãy lấy key từ đúng tài khoản Tailscale máy này đang đăng nhập.");
         }
-      } catch { /* couldn't check (e.g. offline) — not worth blocking the save over */ }
+      } catch { /* offline */ }
     } catch (e) { toast.err(String(e)); }
     finally { setOauthSaving(false); }
   };
   const clearOauth = async () => {
     const ok = await confirmModal({
-      title: "Xoá cấu hình OAuth Client?",
-      message: "App sẽ ngừng tự tạo Auth Key — quay lại phải dán tay như trước. OAuth Client trên Tailscale không bị ảnh hưởng, chỉ xoá khỏi máy này.",
+      title: "Xoá cấu hình tự tạo mã Tailscale?",
+      message: "App sẽ ngừng tự tạo Auth Key — quay lại phải dán tay như trước. Cấu hình trên Tailscale không bị ảnh hưởng, chỉ xoá khỏi máy này.",
       danger: true,
     });
     if (ok !== true) return;
     try {
       await tailscaleOauthClear();
-      setOauth({ clientId: "", hasSecret: false, tag: "" });
-      setOauthEdit({ clientId: "", clientSecret: "", tag: "tag:hirlogin" });
+      setOauth({ clientId: "", hasSecret: false, isApiKey: false, tag: "" });
+      setOauthEdit({ clientId: "", clientSecret: "", apiKey: "", tag: "tag:hirlogin" });
+      setAclOutcome(null);
       setOauthOpen(false);
-      toast.ok("Đã xoá cấu hình OAuth Client.");
+      toast.ok("Đã xoá cấu hình Tailscale API.");
     } catch (e) { toast.err(String(e)); }
   };
   const isConnected = !!(sync?.enabled && sync?.server_url && sync?.token);
@@ -115,7 +192,47 @@ export function TeamTab({
       if (st.running) { setServerPort(st.port ?? 8787); setServerIp(st.tailscale_ip ?? null); setMode("host"); }
     } catch { /* ignore */ }
   };
-  const refreshTs = () => tailscaleStatus().then((s) => setTsInstalled(s.installed)).catch(() => setTsInstalled(false));
+  const refreshTs = () => tailscaleStatus().then((s) => {
+    setTsInstalled(s.installed);
+    setTsConnected(s.connected);
+    setTsIp(s.ip ?? null);
+    return s;
+  }).catch(() => {
+    setTsInstalled(false);
+    setTsConnected(false);
+    setTsIp(null);
+    return { installed: false, connected: false, ip: null };
+  });
+  const loginTailscale = async () => {
+    setTsLoggingIn(true);
+    try {
+      const res = await tailscaleLogin();
+      if (res.connected && res.ip) {
+        setTsConnected(true);
+        setTsIp(res.ip);
+        toast.ok(`Đã đăng nhập Tailscale (${res.ip})`);
+        return true;
+      }
+      if (res.url) {
+        await openUrl(res.url).catch(() => {});
+      }
+      toast.info("Hãy hoàn tất đăng nhập Tailscale trên trình duyệt vừa mở — app sẽ tự nhận khi xong.");
+      for (let i = 0; i < 45; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const st = await refreshTs();
+        if (st.connected && st.ip) {
+          toast.ok(`Đã đăng nhập Tailscale (${st.ip}) — sẵn sàng bật máy chủ!`);
+          return true;
+        }
+      }
+      return false;
+    } catch (e) {
+      toast.err(String(e));
+      return false;
+    } finally {
+      setTsLoggingIn(false);
+    }
+  };
   const refreshFw = () => firewallStatus().then(setFw).catch(() => setFw(null));
   // One admin prompt adds a rule for the app itself, so every port it uses is open.
   const grantFw = async () => {
@@ -139,8 +256,23 @@ export function TeamTab({
         if (synCleared) onSyncChange({ enabled: false, server_url: null, token: null });
         useTeam.getState().refresh();
       } else {
-        const token = (sync?.token ?? "").trim();
-        if (token.length < 8) { toast.err("Nhập Token quản trị (từ 8 ký tự) trước khi bật server."); return; }
+        // Step 1: Ensure Tailscale is installed & logged in on this server PC before hosting.
+        const ts = await refreshTs();
+        if (!ts.installed) {
+          toast.err("Máy này chưa cài Tailscale — bấm nút Tải & cài Tailscale rồi đăng nhập trước khi bật máy chủ.");
+          return;
+        }
+        if (!ts.connected) {
+          toast.info("Cần đăng nhập Tailscale trước khi bật máy chủ — đang mở trang đăng nhập…");
+          const ok = await loginTailscale();
+          if (!ok) return;
+        }
+        // Step 2: Auto-generate a strong admin token if the user left it blank.
+        let token = (sync?.token ?? "").trim();
+        if (token.length < 8) {
+          token = generateAdminToken();
+          onSyncChange({ token });
+        }
         const actualPort = await teamServerStart(serverPort, token);
         setServerPort(actualPort);
         setServerRunning(true);
@@ -149,10 +281,17 @@ export function TeamTab({
         const url = `http://${st.tailscale_ip ?? "127.0.0.1"}:${actualPort}`;
         await onSyncCommit({ enabled: true, server_url: url, token, device_name: sync?.device_name ?? null, slim_local: sync?.slim_local ?? true });
         useTeam.getState().refresh();
-        // Other machines can only reach this one if the firewall lets the app in.
+        // Step 3: Auto-grant Windows firewall so members are never blocked.
         const f = await firewallStatus().catch(() => null);
         setFw(f);
         if (f?.supported && !f.granted) await grantFw();
+        // Step 4: Auto-configure Tailscale ACL (tagOwners + tcp:8787) if API Key / OAuth is saved.
+        if (oauthReady) {
+          await runEnsureAcl(actualPort, true);
+        } else {
+          setOauthOpen(true);
+        }
+        toast.ok(`Đã bật máy chủ tại ${st.tailscale_ip ?? "127.0.0.1"}:${actualPort}`);
       }
       refreshConflict();
       refreshSyncedElsewhere();
@@ -267,7 +406,7 @@ export function TeamTab({
       )}
 
       {mode === "host" && (
-        <Section title="Làm máy chủ" desc="Bật ở máy chạy 24/24. Nhân sự kết nối vào máy này để dùng chung profile.">
+        <Section title="Làm máy chủ" desc="Đăng nhập Tailscale rồi bấm Bật máy chủ — app tự tạo token, mở tường lửa và cấu hình mạng cho nhân sự.">
           {!serverRunning && syncedElsewhere && (
             <Block>
               <div className="rounded-lg bg-warning-alpha-10 p-3 text-paragraph-xs text-warning-base">
@@ -275,20 +414,49 @@ export function TeamTab({
               </div>
             </Block>
           )}
-          <Row label="Máy chủ" hint={serverRunning ? `Đang chạy ở cổng ${serverPort}` : "Đang tắt"}>
+          <Row
+            label="Bước 1 · Tài khoản Tailscale"
+            hint={
+              tsInstalled === false
+                ? "Chưa cài Tailscale trên máy này."
+                : tsConnected && tsIp
+                  ? <>Đã đăng nhập · <span className="mono">{tsIp}</span></>
+                  : "Chưa đăng nhập Tailscale. Đăng nhập tài khoản quản trị để máy nhân sự kết nối vào."
+            }
+          >
+            <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+              {tsInstalled === false ? (
+                <Button variant="primary" mode="stroke" size="small" onClick={() => openUrl("https://tailscale.com/download").catch(() => {})}>
+                  Tải & cài Tailscale
+                </Button>
+              ) : tsConnected ? (
+                <Pill tone="success"><Dot on />Đã đăng nhập</Pill>
+              ) : (
+                <Button variant="primary" mode="filled" size="small" onClick={loginTailscale} isLoading={tsLoggingIn}>
+                  Đăng nhập Tailscale
+                </Button>
+              )}
+            </div>
+          </Row>
+          <Row label="Bước 2 · Máy chủ Hir-Login" hint={serverRunning ? `Đang chạy ở cổng ${serverPort}` : "Tự tạo Token quản trị & cấp tường lửa khi bật"}>
             <div className="sm:text-right">
-              <Button variant={serverRunning ? "neutral" : "primary"} mode={serverRunning ? "stroke" : "filled"} size="small" onClick={toggleServer} isLoading={serverBusy} disabled={!serverRunning && syncedElsewhere}>
+              <Button variant={serverRunning ? "neutral" : "primary"} mode={serverRunning ? "stroke" : "filled"} size="small" onClick={toggleServer} isLoading={serverBusy || tsLoggingIn} disabled={!serverRunning && syncedElsewhere}>
                 {serverRunning ? "Tắt máy chủ" : "Bật máy chủ"}
               </Button>
             </div>
           </Row>
           {!serverRunning && (
-            <>
-              <Row label="Cổng"><Input inputSize="small" type="number" value={serverPort} onChange={(e) => setServerPort(Number(e.target.value) || 8787)} /></Row>
-              <Row label="Token quản trị" hint="Chìa khoá của riêng bạn (từ 8 ký tự). Nhân sự sẽ có mã riêng, không dùng token này.">
-                <Input inputSize="small" type="password" value={sync?.token ?? ""} onChange={(e) => onSyncChange({ token: e.target.value })} placeholder="Ít nhất 8 ký tự" />
-              </Row>
-            </>
+            <Block>
+              <button type="button" onClick={() => setHostExtraOpen((v) => !v)} className="self-start border-0 bg-transparent p-0 text-label-xs text-text-soft-400 hover:text-text-strong-950">
+                {hostExtraOpen ? "▾ Ẩn tuỳ chọn cổng & token riêng" : "▸ Tuỳ chọn cổng & token riêng (mặc định tự tạo)"}
+              </button>
+              {hostExtraOpen && (
+                <div className="mt-2 flex flex-col gap-2">
+                  <Input inputSize="small" type="number" label="Cổng" value={serverPort} onChange={(e) => setServerPort(Number(e.target.value) || 8787)} />
+                  <Input inputSize="small" type="password" label="Token quản trị (để trống = tự tạo ngẫu nhiên)" value={sync?.token ?? ""} onChange={(e) => onSyncChange({ token: e.target.value })} placeholder="Tự động tạo khi bấm Bật máy chủ" />
+                </div>
+              )}
+            </Block>
           )}
           <Row label="Tự mở khi bật máy" hint="Máy chủ tự chạy lại và thu nhỏ vào khay hệ thống.">
             <div className="sm:flex sm:justify-end">
@@ -298,39 +466,86 @@ export function TeamTab({
           {serverRunning && (
             <Block>
               <div className="flex flex-col gap-0.5">
-                <span className="text-label-sm text-text-strong-950">Tự động tạo Auth Key cho nhân sự</span>
+                <span className="text-label-sm text-text-strong-950">Bước 3 · Tự động mở ACL & cấp mã Tailscale cho nhân sự</span>
                 <span className="text-paragraph-xs text-text-soft-400">
-                  Thiết lập một lần. Sau đó mỗi mã ở mục <b>Nhân sự</b> bên dưới tự kèm quyền vào mạng Tailscale — không cần dán tay.
+                  Dán 1 lần duy nhất để app tự cấu hình ACL cổng {serverPort} và tự gắn quyền mạng vào mỗi mã ở mục <b>Nhân sự</b> bên dưới.
                 </span>
               </div>
               {oauthReady ? (
-                <div className="flex flex-col gap-1.5">
-                  <p className="m-0 text-paragraph-xs text-text-soft-400">
-                    Đã bật, thẻ <code className="mono">{oauth.tag}</code>. Mỗi mã nhân sự tự kèm một Auth Key riêng (hạn 90 ngày).
-                  </p>
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Pill tone="success"><Dot on />{oauth.isApiKey ? "Đã bật (API Key)" : "Đã bật (OAuth)"} · {oauth.tag || "tag:hirlogin"}</Pill>
+                    <Button variant="neutral" mode="stroke" size="xsmall" isLoading={aclBusy} onClick={() => runEnsureAcl(serverPort, false)}>
+                      Kiểm tra & tự mở cổng {serverPort} trên Tailscale
+                    </Button>
+                  </div>
+                  {aclOutcome?.status === "no_permission" && (
+                    <div className="flex flex-col gap-2 rounded-lg bg-warning-alpha-10 p-3 text-paragraph-xs text-warning-base">
+                      <span>OAuth Client hiện chưa có quyền sửa ACL (Policy File). Nếu máy thành viên báo <b>hết thời gian chờ</b>, dán nhanh đoạn ACL chuẩn dưới đây vào <b>console.tailscale.com → Access controls → JSON editor</b> (dùng được cho mọi máy chủ, không cần sửa IP nữa):</span>
+                      <div className="flex flex-wrap gap-2">
+                        <Button variant="primary" mode="stroke" size="xsmall" onClick={async () => { await clip.write(buildRecommendedAcl(oauth.tag || "tag:hirlogin", serverPort)); toast.ok("Đã copy ACL chuẩn — dán vào Tailscale JSON editor rồi bấm Save"); }}>
+                          Copy ACL chuẩn
+                        </Button>
+                        <Button variant="neutral" mode="stroke" size="xsmall" onClick={() => openUrl("https://login.tailscale.com/admin/acls/file").catch(() => {})}>
+                          Mở Tailscale ACL
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex gap-3">
                     <button type="button" className="self-start border-0 bg-transparent p-0 text-paragraph-xs text-text-soft-400 underline hover:text-text-sub-600" onClick={() => setOauthOpen((v) => !v)}>
-                      Đổi Client ID/Secret
+                      Đổi cấu hình
                     </button>
                     <button type="button" className="self-start border-0 bg-transparent p-0 text-paragraph-xs text-text-soft-400 underline hover:text-error-base" onClick={clearOauth}>
-                      Xoá cấu hình OAuth
+                      Xoá cấu hình
                     </button>
                   </div>
                 </div>
               ) : (
                 <div>
-                  <Button variant="primary" mode="stroke" size="small" onClick={() => setOauthOpen((v) => !v)}>Thiết lập</Button>
+                  <Button variant="primary" mode="stroke" size="small" onClick={() => setOauthOpen((v) => !v)}>Thiết lập tự động</Button>
                 </div>
               )}
               {oauthOpen && (
-                <div className="flex flex-col gap-2 rounded-lg bg-bg-weak-50 p-3 ring-1 ring-inset ring-stroke-soft-200">
-                  <span className="text-paragraph-xs text-text-sub-600">
-                    Tạo 1 lần ở <a href="#" className="text-primary-base hover:underline" onClick={(e) => { e.preventDefault(); openUrl("https://login.tailscale.com/admin/settings/oauth").catch(() => {}); }}>console.tailscale.com → Access controls → OAuth clients</a>: thêm 1 thẻ tên tuỳ ý (ví dụ <code className="mono">tag:hirlogin</code> hoặc <code className="mono">tag:halo</code> — đặt gì cũng được) rồi tạo OAuth Client với quyền <code className="mono">auth_keys</code>, gán đúng thẻ đó. Dán Client ID/Secret vào đây.
-                  </span>
-                  <Input inputSize="small" value={oauthEdit.clientId} onChange={(e) => setOauthEdit((s) => ({ ...s, clientId: e.target.value }))} label="Client ID" placeholder="k..." />
-                  <Input inputSize="small" type="password" value={oauthEdit.clientSecret} onChange={(e) => setOauthEdit((s) => ({ ...s, clientSecret: e.target.value }))} label="Client Secret" placeholder={oauth.hasSecret ? "Đã lưu — dán lại nếu muốn đổi" : "tskey-client-..."} />
-                  <Input inputSize="small" value={oauthEdit.tag} onChange={(e) => setOauthEdit((s) => ({ ...s, tag: e.target.value }))} label="Thẻ (tag) đã gán cho OAuth Client — gõ đúng tên bạn đã đặt" placeholder="vd: tag:hirlogin" />
-                  <div><Button variant="primary" mode="filled" size="small" onClick={saveOauth} isLoading={oauthSaving}>Lưu</Button></div>
+                <div className="flex flex-col gap-2.5 rounded-lg bg-bg-weak-50 p-3 ring-1 ring-inset ring-stroke-soft-200">
+                  <Segmented
+                    value={oauthMode}
+                    onChange={(v) => setOauthMode(v as "oauth" | "apikey")}
+                    options={[
+                      { value: "oauth", label: "OAuth Client (vĩnh viễn · khuyên dùng)" },
+                      { value: "apikey", label: "API Key (nhanh · hạn 90 ngày)" },
+                    ]}
+                  />
+                  {oauthMode === "oauth" ? (
+                    <>
+                      <div className="flex flex-col gap-1.5 rounded-md bg-bg-white-0 p-2.5 text-paragraph-xs text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-text-strong-950">Tạo 1 lần — dùng vĩnh viễn cho mọi máy chủ:</span>
+                          <Button variant="primary" mode="stroke" size="xsmall" onClick={() => openUrl("https://login.tailscale.com/admin/settings/trust-credentials/add").catch(() => {})}>
+                            Mở trang tạo OAuth Client
+                          </Button>
+                        </div>
+                        <span>Chọn <b>OAuth</b> → bước <b>2 Scopes</b> tick <b>Write</b> đúng 3 mục:</span>
+                        <ul className="m-0 list-disc pl-4 text-text-strong-950">
+                          <li><b>General → Policy File</b>: Write <span className="text-text-soft-400">(tự mở cổng {serverPort} & khai báo thẻ trên ACL)</span></li>
+                          <li><b>Devices → Core</b>: Write <span className="text-text-soft-400">(kiểm tra đúng tailnet máy chủ)</span></li>
+                          <li><b>Keys → Auth Keys</b>: Write + chọn thẻ <span className="text-text-soft-400">(vd: tag:hirgroup — tự tạo mã nhân sự)</span></li>
+                        </ul>
+                      </div>
+                      <Input inputSize="small" value={oauthEdit.clientId} onChange={(e) => setOauthEdit((s) => ({ ...s, clientId: e.target.value }))} label="Client ID" placeholder="k..." />
+                      <Input inputSize="small" type="password" value={oauthEdit.clientSecret} onChange={(e) => setOauthEdit((s) => ({ ...s, clientSecret: e.target.value }))} label="Client Secret" placeholder={oauth.hasSecret && !oauth.isApiKey ? "Đã lưu — dán lại nếu muốn đổi" : "tskey-client-..."} />
+                      <Input inputSize="small" value={oauthEdit.tag} onChange={(e) => setOauthEdit((s) => ({ ...s, tag: e.target.value }))} label="Thẻ (tag) đã gán cho OAuth Client — gõ đúng tên bạn đã đặt" placeholder="vd: tag:hirgroup" />
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-paragraph-xs text-text-sub-600">
+                        Vào <a href="#" className="text-primary-base hover:underline" onClick={(e) => { e.preventDefault(); openUrl("https://login.tailscale.com/admin/settings/keys").catch(() => {}); }}>Tailscale → Settings → Keys</a>, bấm <b>Generate access token</b> rồi dán vào đây — app sẽ <b>tự khai báo thẻ, tự mở cổng {serverPort} trong ACL</b> và tự cấp mã cho từng nhân sự (hạn tối đa 90 ngày).
+                      </span>
+                      <Input inputSize="small" type="password" value={oauthEdit.apiKey} onChange={(e) => setOauthEdit((s) => ({ ...s, apiKey: e.target.value }))} label="Tailscale API Access Token" placeholder={oauth.hasSecret && oauth.isApiKey ? "Đã lưu — dán lại nếu muốn đổi" : "tskey-api-..."} />
+                      <Input inputSize="small" value={oauthEdit.tag} onChange={(e) => setOauthEdit((s) => ({ ...s, tag: e.target.value }))} label="Tên thẻ cho nhân sự (mặc định tag:hirlogin, app tự tạo giúp)" placeholder="tag:hirlogin" />
+                    </>
+                  )}
+                  <div><Button variant="primary" mode="filled" size="small" onClick={saveOauth} isLoading={oauthSaving}>Lưu & tự cấu hình</Button></div>
                 </div>
               )}
             </Block>

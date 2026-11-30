@@ -3648,19 +3648,65 @@ async fn tailscale_status() -> Value {
     serde_json::json!({ "installed": installed, "connected": connected, "ip": ip })
 }
 
+/// Triggers Tailscale's interactive browser sign-in flow on this server PC.
+#[tauri::command]
+async fn tailscale_login() -> Result<Value, String> {
+    let (connected, ip, url) = tokio::task::spawn_blocking(tailscale::login_interactive)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "connected": connected, "ip": ip, "url": url }))
+}
+
+/// Auto-ensures Tailscale ACL declares the configured tag and opens `tcp:{port}` to any server PC.
+#[tauri::command]
+async fn tailscale_ensure_acl(port: u16) -> Result<tailscale::AclSyncOutcome, String> {
+    let s = settings::load().map_err(|e| e.to_string())?;
+    let o = s
+        .server_host
+        .tailscale_oauth
+        .ok_or_else(|| "chưa cấu hình Tailscale API Key hoặc OAuth Client".to_string())?;
+    tailscale::ensure_acl_ready(&o.client_id, &o.client_secret, &o.tag, port)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn tailscale_oauth_get() -> Value {
     let s = settings::load().unwrap_or_default();
     match s.server_host.tailscale_oauth {
-        Some(o) => serde_json::json!({"client_id": o.client_id, "has_secret": !o.client_secret.is_empty(), "tag": o.tag}),
-        None => serde_json::json!({"client_id": "", "has_secret": false, "tag": ""}),
+        Some(o) => serde_json::json!({
+            "client_id": o.client_id,
+            "has_secret": !o.client_secret.is_empty(),
+            "is_api_key": o.client_secret.trim().starts_with("tskey-api-") || o.client_id.trim().starts_with("tskey-api-"),
+            "tag": o.tag,
+        }),
+        None => serde_json::json!({"client_id": "", "has_secret": false, "is_api_key": false, "tag": ""}),
     }
 }
 
 #[tauri::command]
 fn tailscale_oauth_set(client_id: String, client_secret: String, tag: String) -> Result<(), String> {
     let mut s = settings::load().map_err(|e| e.to_string())?;
-    s.server_host.tailscale_oauth = Some(settings::TailscaleOauth { client_id, client_secret, tag });
+    let trimmed_sec = client_secret.trim().to_string();
+    let trimmed_cid = client_id.trim().to_string();
+    let (cid, secret) = if trimmed_sec.starts_with("tskey-api-") {
+        ("api-key".to_string(), trimmed_sec)
+    } else if trimmed_cid.starts_with("tskey-api-") {
+        ("api-key".to_string(), trimmed_cid)
+    } else if trimmed_sec.is_empty() {
+        let prev = s
+            .server_host
+            .tailscale_oauth
+            .as_ref()
+            .filter(|p| p.client_id == trimmed_cid && !p.client_secret.is_empty())
+            .map(|p| p.client_secret.clone())
+            .ok_or_else(|| "Cần đủ Client ID và Client Secret.".to_string())?;
+        (trimmed_cid, prev)
+    } else {
+        (trimmed_cid, trimmed_sec)
+    };
+    s.server_host.tailscale_oauth = Some(settings::TailscaleOauth { client_id: cid, client_secret: secret, tag });
     settings::save(&s).map_err(|e| e.to_string())
 }
 
@@ -4499,6 +4545,8 @@ pub fn run() {
             team_invite_parse,
             team_invite_join,
             tailscale_status,
+            tailscale_login,
+            tailscale_ensure_acl,
             tailscale_oauth_get,
             tailscale_oauth_set,
             tailscale_oauth_verify,

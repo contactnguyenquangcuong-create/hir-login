@@ -776,25 +776,30 @@ pub(crate) fn device_name(cfg: &SyncConfig) -> String {
 
 /// What travels between machines besides `trash::KEEP` (the account data a
 /// restored-from-trash profile needs): the open tabs and the history-adjacent
-/// state, so a profile picks up where it was left. Caches stay out.
+/// state, so a profile picks up where it was left. Caches, icon DBs, and
+/// browser telemetry stay out so bundles stay small and sync fast on HDDs.
 const SYNC_EXTRA: &[&str] = &[
     "Default/Sessions",
     "Default/Session Storage",
     "Default/Top Sites",
     "Default/Shortcuts",
-    "Default/Network Action Predictor",
     "Default/Account Web Data",
     "Default/Extension Rules",
     "Default/Extension Scripts",
     "Default/WebStorage",
     "Default/Storage",
-    "Default/DIPS",
     // Extensions installed inside the profile and the data they keep.
     "Default/Extensions",
     "Default/Managed Extension Settings",
     "Default/Sync Extension Settings",
     "Default/Local App Settings",
 ];
+
+/// Entries in `trash::KEEP` that are pure rebuildable icon caches rather than
+/// account state — never needed on the sync server.
+fn is_sync_excluded_root(rel: &str) -> bool {
+    matches!(rel, "Default/Favicons")
+}
 
 pub(crate) fn synced_paths() -> impl Iterator<Item = &'static str> {
     trash::KEEP.iter().copied().chain(SYNC_EXTRA.iter().copied())
@@ -817,9 +822,82 @@ fn is_unportable(rel: &str) -> bool {
         || SEALED.iter().any(|(path, _, _)| *path == rel)
 }
 
-/// What travels as plain files: everything in `synced_paths` that is not sealed.
+/// What travels as plain files: everything in `synced_paths` that is not sealed
+/// and not a pure rebuildable cache.
 pub(crate) fn raw_paths() -> impl Iterator<Item = &'static str> {
-    synced_paths().filter(|p| !is_unportable(p))
+    synced_paths().filter(|p| !is_unportable(p) && !is_sync_excluded_root(p))
+}
+
+/// True for any file or directory path inside `user-data/` (or a bundle zip) that is
+/// pure Chromium cache, lock, log, journal, or temp junk — never synced and stripped
+/// server-side if sent by an older client.
+pub(crate) fn is_sync_junk(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let sub = norm.strip_prefix("user-data/").unwrap_or(&norm);
+    // Excluded top-level junk DBs
+    if matches!(
+        sub,
+        "Default/Favicons"
+            | "Default/Favicons-journal"
+            | "Default/Network Action Predictor"
+            | "Default/Network Action Predictor-journal"
+            | "Default/DIPS"
+            | "Default/DIPS-wal"
+            | "Default/DIPS-shm"
+            | "Default/History-journal"
+            | "Default/History Provider Cache"
+            | "Default/DownloadMetadata"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = sub.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(leaf) = parts.last().copied() else { return false };
+    let leaf_lower = leaf.to_ascii_lowercase();
+    // Lock/log/temp/SQLite journal files
+    if matches!(leaf, "LOCK" | "LOG" | "LOG.old" | "CURRENT.bak")
+        || leaf_lower.ends_with(".tmp")
+        || leaf_lower.ends_with(".temp")
+        || leaf_lower.ends_with("-journal")
+        || leaf_lower.ends_with("-wal")
+        || leaf_lower.ends_with("-shm")
+        || leaf_lower.ends_with(".bak")
+        || leaf_lower.ends_with(".old")
+        || leaf_lower.ends_with(".dmp")
+    {
+        return true;
+    }
+    // Any ancestor segment that is a Chromium cache/temp directory (e.g. inside Default/Storage)
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        if matches!(
+            *seg,
+            "Cache"
+                | "Code Cache"
+                | "GPUCache"
+                | "DawnCache"
+                | "DawnGraphiteCache"
+                | "DawnWebGPUCache"
+                | "CacheStorage"
+                | "ScriptCache"
+                | "ShaderCache"
+                | "GrShaderCache"
+                | "GraphiteDawnCache"
+                | "Media Cache"
+                | "Shared Dictionary"
+                | "blob_storage"
+                | "VideoDecodeStats"
+                | "File System"
+                | "Crashpad"
+                | "BrowserMetrics"
+                | "Safe Browsing"
+                | "component_crx_cache"
+                | "extensions_crx_cache"
+                | "Temp"
+                | "hir-proxy-ext"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The proxy a profile is bound to, if any. It travels inside the bundle so a
@@ -850,8 +928,11 @@ fn build_bundle(id: &str) -> Result<Vec<u8>> {
     let mut buf = std::io::Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut buf);
+        // Fast deflate level 1: ~3-5x faster packing than default level 6 with near-identical size,
+        // keeping close/upload snappy especially on HDDs.
         let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(1));
         zip.start_file("profile.json", opts)?;
         zip.write_all(crate::profile::team_json(&stored)?.as_bytes())?;
         // `null` when the profile connects directly, so unbinding syncs too.
@@ -860,10 +941,8 @@ fn build_bundle(id: &str) -> Result<Vec<u8>> {
 
         let udd = store::user_data_root()?.join(id);
         if udd.exists() {
-            // A site's own store of what it made (Google Flow keeps every generated video there:
-            // 300 MB in one profile) is a cache, not the login, and made every open and close of
-            // that profile a long wait. Such a site stays out of the bundle; the receiving machine
-            // keeps the one it has (see `apply_bundle_inner`).
+            // A site's own store of what it made (media/video caches in IndexedDB) is a cache,
+            // not the login, and made every open and close of that profile a long wait.
             let left_out = oversized_indexeddb(&udd.join(INDEXEDDB));
             if !left_out.is_empty() {
                 slog!("{id}: left out of the bundle as a site cache: {}", left_out.iter().map(|(o, n)| format!("{o} ({} MB)", n / 1_000_000)).collect::<Vec<_>>().join(", "));
@@ -873,7 +952,15 @@ fn build_bundle(id: &str) -> Result<Vec<u8>> {
             zip.write_all(serde_json::to_string(&skip.iter().collect::<Vec<_>>())?.as_bytes())?;
             for rel in raw_paths() {
                 let src = udd.join(rel);
-                if rel == INDEXEDDB && src.is_dir() {
+                if rel == "Default/History" && src.is_file() {
+                    // History grows to tens of MB of browsing logs; skip oversized history DBs.
+                    if fs::metadata(&src).map(|m| m.len() > MAX_HISTORY_SYNC_BYTES).unwrap_or(false) {
+                        continue;
+                    }
+                }
+                if rel == "Default/Sessions" && src.is_dir() {
+                    add_recent_sessions(&mut zip, &src, &format!("user-data/{rel}"), opts)?;
+                } else if rel == INDEXEDDB && src.is_dir() {
                     if let Ok(rd) = fs::read_dir(&src) {
                         for e in rd.flatten() {
                             let name = e.file_name().to_string_lossy().to_string();
@@ -982,8 +1069,60 @@ fn build_bundle(id: &str) -> Result<Vec<u8>> {
 const INDEXEDDB: &str = "Default/IndexedDB";
 /// In a bundle: the IndexedDB origins left out of it (a JSON list).
 const LEFT_OUT_FILE: &str = "left-out.json";
-/// A site's IndexedDB bigger than this in one profile is a cache of what it made, not a login.
-const INDEXEDDB_ORIGIN_LIMIT: u64 = 50 * 1024 * 1024;
+/// A site's IndexedDB bigger than 15 MB in one profile is a media/asset cache, not a login token.
+const INDEXEDDB_ORIGIN_LIMIT: u64 = 15 * 1024 * 1024;
+/// Any individual `.indexeddb.blob/` file larger than 4 MB is cached media, never a session token.
+pub(crate) const MAX_INDEXEDDB_BLOB_BYTES: u64 = 4 * 1024 * 1024;
+/// Skip huge browsing-history DBs (> 4 MB) from team sync bundles.
+const MAX_HISTORY_SYNC_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Chrome leaves old `Session_*` and `Tabs_*` snapshots piling up in `Default/Sessions`.
+/// Keep only the 2 newest `Session_*` and 2 newest `Tabs_*` files (plus any other tiny non-junk file).
+fn add_recent_sessions<W: Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    src: &Path,
+    prefix: &str,
+    opts: zip::write::SimpleFileOptions,
+) -> Result<()> {
+    let Ok(rd) = fs::read_dir(src) else { return Ok(()) };
+    let mut sessions: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = Vec::new();
+    let mut tabs: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = Vec::new();
+    let mut others: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        let child = format!("{prefix}/{name}");
+        if is_sync_junk(&child) {
+            continue;
+        }
+        let mtime = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if name.starts_with("Session_") {
+            sessions.push((mtime, child, p));
+        } else if name.starts_with("Tabs_") {
+            tabs.push((mtime, child, p));
+        } else {
+            others.push((child, p));
+        }
+    }
+    sessions.sort_by(|a, b| b.0.cmp(&a.0));
+    tabs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, child, p) in sessions.into_iter().take(2) {
+        add_file(zip, &p, &child, opts)?;
+    }
+    for (_, child, p) in tabs.into_iter().take(2) {
+        add_file(zip, &p, &child, opts)?;
+    }
+    for (child, p) in others {
+        add_file(zip, &p, &child, opts)?;
+    }
+    Ok(())
+}
 
 /// The origin an IndexedDB entry belongs to: `https_flow.google.com_0.indexeddb.leveldb` and
 /// `….indexeddb.blob` are one site's.
@@ -1011,14 +1150,18 @@ fn oversized_indexeddb(dir: &Path) -> Vec<(String, u64)> {
     big
 }
 
-/// Files that are compressed already (pictures, video, fonts, archives, a site's stored blobs):
-/// deflating them again costs time and saves nothing.
+/// Files that are compressed already (pictures, video, fonts, archives, LevelDB Snappy tables,
+/// site blobs): deflating them again costs CPU/time and saves almost nothing.
 fn is_precompressed(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains(".indexeddb.blob/")
-        || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".mp3", ".woff", ".woff2", ".zip", ".crx", ".gz", ".br", ".wasm"]
-            .iter()
-            .any(|ext| lower.ends_with(ext))
+        || [
+            ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".mp4", ".webm", ".mkv", ".mov",
+            ".mp3", ".woff", ".woff2", ".zip", ".crx", ".gz", ".br", ".wasm", ".ldb", ".sst",
+            ".pak", ".pdf",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 fn add_file<W: Write + std::io::Seek>(
@@ -1027,6 +1170,15 @@ fn add_file<W: Write + std::io::Seek>(
     name: &str,
     opts: zip::write::SimpleFileOptions,
 ) -> Result<()> {
+    if is_sync_junk(name) {
+        return Ok(());
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains(".indexeddb.blob/")
+        && fs::metadata(src).map(|m| m.len() > MAX_INDEXEDDB_BLOB_BYTES).unwrap_or(false)
+    {
+        return Ok(());
+    }
     let Ok(bytes) = fs::read(src) else { return Ok(()) };
     let opts = if is_precompressed(name) { opts.compression_method(zip::CompressionMethod::Stored) } else { opts };
     zip.start_file(name, opts)?;
@@ -1040,6 +1192,9 @@ fn add_dir<W: Write + std::io::Seek>(
     prefix: &str,
     opts: zip::write::SimpleFileOptions,
 ) -> Result<()> {
+    if is_sync_junk(&format!("{prefix}/_")) {
+        return Ok(());
+    }
     let Ok(rd) = fs::read_dir(src) else { return Ok(()) };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1141,16 +1296,26 @@ fn apply_bundle_inner(id: &str, bytes: &[u8], keep_local_session: bool) -> Resul
     let mut proxy_in_bundle: Option<Option<crate::proxy::ProxyEntry>> = None;
     // When the bundle's proxy binding was last changed by a person (0 = never, or an older build).
     let mut bundle_proxy_at: u64 = 0;
+    // Defer the profile JSON write until after proxy.json is read so we do ONE atomic fsync
+    // per profile instead of up to 4 separate fsyncs (critical for spinning HDDs).
+    let mut pending_profile: Option<crate::profile::StoredProfile> = None;
     // extension id -> (relative path, bytes) of every file the bundle carries for it
     let mut bundled_ext: HashMap<String, Vec<(String, Vec<u8>)>> = HashMap::new();
     // The portable files this bundle carried (cookies, saved passwords), by name.
     let mut saw_portable: Vec<String> = Vec::new();
+    // Avoid calling fs::create_dir_all redundantly for every file in the same directory on HDD.
+    let mut created_dirs: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
         let Some(rel) = f.enclosed_name() else { continue };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if f.is_dir() {
             continue;
+        }
+        if let Some(sub) = rel_str.strip_prefix("user-data/") {
+            if keep_local_session || is_unportable(sub) || is_sync_junk(sub) {
+                continue;
+            }
         }
         let mut buf = Vec::with_capacity(f.size() as usize);
         f.read_to_end(&mut buf)?;
@@ -1169,9 +1334,6 @@ fn apply_bundle_inner(id: &str, bytes: &[u8], keep_local_session: bool) -> Resul
             continue;
         }
         if rel_str == "profile.json" {
-            // Merge just the fingerprint config + name/notes; keep this
-            // machine's own _meta (folder, pin, extensions) as-is so a pull
-            // never reshuffles local organisation.
             if let Ok(remote) = serde_json::from_slice::<crate::profile::StoredProfile>(&buf) {
                 let existed = crate::profile::load_raw(id).is_ok();
                 let mut local = crate::profile::load_raw(id).unwrap_or(remote.clone());
@@ -1226,17 +1388,11 @@ fn apply_bundle_inner(id: &str, bytes: &[u8], keep_local_session: bool) -> Resul
                 if take_remote_pin {
                     local.meta.pin = remote.meta.pin.clone();
                 }
-                let _ = crate::profile::save_raw_exact(&mut local);
                 if existed {
-                    // `save_raw` keeps this machine's pin and folder on purpose
-                    // (they have their own setters), so set them explicitly.
-                    if crate::profile::load_raw(id).map(|l| l.meta.pinned).ok() != Some(remote.meta.pinned) {
-                        let _ = crate::profile::set_pin(id, remote.meta.pinned);
-                    }
-                    if crate::profile::load_raw(id).map(|l| l.meta.folder).ok().as_deref() != Some(remote.meta.folder.as_str()) {
-                        let _ = crate::profile::set_folder(id, &remote.meta.folder);
-                    }
+                    local.meta.pinned = remote.meta.pinned;
+                    local.meta.folder = remote.meta.folder.trim().to_string();
                 }
+                pending_profile = Some(local);
             }
             continue;
         }
@@ -1253,14 +1409,11 @@ fn apply_bundle_inner(id: &str, bytes: &[u8], keep_local_session: bool) -> Resul
             continue;
         }
         let Some(sub) = rel_str.strip_prefix("user-data/") else { continue };
-        if keep_local_session || is_unportable(sub) {
-            // An older build sent its own sealed files raw; they cannot be opened here and
-            // would replace this machine's key and logins with the other machine's.
-            continue;
-        }
         let out = udd.join(sub);
         if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent)?;
+            if created_dirs.insert(parent.to_path_buf()) {
+                fs::create_dir_all(parent)?;
+            }
         }
         fs::write(out, buf)?;
     }
@@ -1269,40 +1422,47 @@ fn apply_bundle_inner(id: &str, bytes: &[u8], keep_local_session: bool) -> Resul
     } else if !saw_portable.iter().any(|n| n == "portable/Cookies") {
         slog!("{id}: this bundle carries no portable cookies — it was made by an older version, or the profile had none — so the login is NOT restored here. Open and close the profile on the machine that is logged in, or use \"Đẩy lại đăng nhập\" there");
     }
-    install_bundled_extensions(bundled_ext);
-    // A bundle from an older build may carry random-id extensions; fold them into
-    // the ones already here so nothing is installed twice.
-    crate::extensions::canonicalize_all();
-    // Bring the proxy across and point the profile at it (same id, so the
-    // binding survives). Remote wins: the profile's proxy is part of what the
-    // team shares.
+    // Apply proxy binding onto `pending_profile` (or load existing if bundle had no profile.json)
+    // and flush to disk ONCE instead of 4 separate fsyncs.
+    let mut local_to_save = pending_profile;
+    let mut skip_proxy_save = false;
     if let Some(proxy) = proxy_in_bundle {
-        if let Ok(mut local) = crate::profile::load_raw(id) {
-            // The newer change wins. A person set this profile's proxy here after the machine that
-            // uploaded this bundle last heard of it: its binding is older, so it does not undo
-            // this one — and this machine, which now holds the newer binding, sends it up.
+        if local_to_save.is_none() {
+            local_to_save = crate::profile::load_raw(id).ok();
+        }
+        if let Some(local) = local_to_save.as_mut() {
             if local.meta.proxy_at > bundle_proxy_at {
                 slog!("{id}: the bundle's proxy binding is older than the one set here — kept this machine's, and it will be sent up");
                 update_state(|st| { st.pending.insert(id.to_string()); });
-                return Ok(());
-            }
-            match proxy {
-                Some(mut p) => {
-                    // The country tag is this machine's own reading of the exit IP.
-                    if let Ok(Some(existing)) = crate::proxy::get(&p.id) {
-                        p.country = existing.country;
+                skip_proxy_save = true;
+            } else {
+                match proxy {
+                    Some(mut p) => {
+                        if let Ok(Some(existing)) = crate::proxy::get(&p.id) {
+                            p.country = existing.country;
+                        }
+                        if let Ok(saved) = crate::proxy::upsert(p) {
+                            let pid = saved.id.clone();
+                            update_state(|st| { st.team_proxies.insert(pid); });
+                            local.meta.proxy_id = Some(saved.id);
+                        }
                     }
-                    if let Ok(saved) = crate::proxy::upsert(p) {
-                        let pid = saved.id.clone();
-                        update_state(|st| { st.team_proxies.insert(pid); });
-                        local.meta.proxy_id = Some(saved.id);
-                    }
+                    None => local.meta.proxy_id = None,
                 }
-                None => local.meta.proxy_id = None,
+                local.meta.proxy_at = bundle_proxy_at;
             }
-            local.meta.proxy_at = bundle_proxy_at;
-            let _ = crate::profile::save_raw(&mut local);
         }
+    }
+    if let Some(mut local) = local_to_save {
+        let _ = crate::profile::save_raw_exact(&mut local);
+    }
+    // Only run the expensive library-wide canonicalize scan when a new/updated extension was
+    // actually written to disk (avoids O(N^2) profile reads on HDD during bulk pulls).
+    if install_bundled_extensions(bundled_ext) {
+        crate::extensions::canonicalize_all();
+    }
+    if skip_proxy_save {
+        return Ok(());
     }
     Ok(())
 }
@@ -1500,10 +1660,15 @@ fn install_portable(udd: &Path, dest_rel: &str, bytes: &[u8], kind: cookies::Sea
 
 /// Puts the extensions that came in a bundle into this machine's extension
 /// folder. An extension already here with the same files is left alone; a
-/// different copy (an updated version) is replaced whole.
-fn install_bundled_extensions(bundled: HashMap<String, Vec<(String, Vec<u8>)>>) {
-    let Ok(root) = store::extensions_dir() else { return };
+/// different copy (an updated version) is replaced whole. Returns `true` if any
+/// extension was actually installed or updated on disk.
+fn install_bundled_extensions(bundled: HashMap<String, Vec<(String, Vec<u8>)>>) -> bool {
+    if bundled.is_empty() {
+        return false;
+    }
+    let Ok(root) = store::extensions_dir() else { return false };
     let removed = crate::extensions::removed();
+    let mut changed = false;
     for (id, files) in bundled {
         if removed.contains(&id) {
             continue;
@@ -1555,11 +1720,14 @@ fn install_bundled_extensions(bundled: HashMap<String, Vec<(String, Vec<u8>)>>) 
             let _ = fs::remove_dir_all(&dst);
             if fs::rename(&tmp, &dst).is_err() {
                 let _ = fs::remove_dir_all(&tmp);
+            } else {
+                changed = true;
             }
         } else {
             let _ = fs::remove_dir_all(&tmp);
         }
     }
+    changed
 }
 
 /// Takes (or renews) this device's lock on a profile: pushes the expiry out
@@ -1878,7 +2046,12 @@ pub async fn checkout(profile_id: &str) -> Result<()> {
         download_ms = t.elapsed().as_millis();
         kb = bytes.len() / 1024;
         let t = std::time::Instant::now();
-        if let Err(e) = apply_bundle_with(profile_id, &bytes, keep_session) {
+        let id_owned = profile_id.to_string();
+        let applied = tokio::task::spawn_blocking(move || apply_bundle_with(&id_owned, &bytes, keep_session))
+            .await
+            .map_err(|e| anyhow::anyhow!("apply task failed: {e}"))
+            .and_then(|r| r);
+        if let Err(e) = applied {
             // Best effort: don't strand the lock on a corrupt bundle.
             let _ = unlock(&base, &token, profile_id, &holder).await;
             return Err(e.context("apply downloaded bundle"));
@@ -1980,7 +2153,11 @@ pub async fn checkin(profile_id: &str) -> Result<()> {
     update_state(|st| { st.pending.insert(profile_id.to_string()); });
 
     let upload: Result<()> = async {
-        let bytes = build_bundle(profile_id).context("zip profile for upload")?;
+        let id_owned = profile_id.to_string();
+        let bytes = tokio::task::spawn_blocking(move || build_bundle(&id_owned))
+            .await
+            .map_err(|e| anyhow::anyhow!("zip task failed: {e}"))?
+            .context("zip profile for upload")?;
         // Renew first: the lock is only good for 6 hours, and an upload without
         // it is refused.
         relock_as(&c, &base, &token, profile_id, &holder, Some("saving")).await?;
@@ -2022,10 +2199,10 @@ pub async fn checkin(profile_id: &str) -> Result<()> {
     mark_synced(profile_id).await;
 
     // The upload and the unlock both succeeded, so the server has the account
-    // data; the caches are the bulk of the disk and rebuild themselves. Never
-    // reached on a failed upload (the `?` above returns first).
+    // data; remove rebuildable caches and junk off the async runtime.
     if cfg.slim_local {
-        slim_local_copy(profile_id);
+        let id_owned = profile_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || slim_local_copy(&id_owned)).await;
     }
     Ok(())
 }
@@ -2066,34 +2243,10 @@ pub async fn push_all_local() -> Result<(usize, usize)> {
     Ok((sent, skipped))
 }
 
-/// Chromium cache directories that are safe to delete: none of them carries
-/// account state, and all are rebuilt on demand.
-const CACHE_DIRS: &[&str] = &[
-    "Default/Cache",
-    "Default/Code Cache",
-    "Default/GPUCache",
-    "Default/DawnGraphiteCache",
-    "Default/DawnWebGPUCache",
-    "Default/Service Worker/CacheStorage",
-    "Default/Service Worker/ScriptCache",
-    "GrShaderCache",
-    "GraphiteDawnCache",
-    "ShaderCache",
-    "Crashpad",
-    "BrowserMetrics",
-];
-
 fn slim_local_copy(profile_id: &str) {
     let Ok(root) = store::user_data_root() else { return };
     let udd = root.join(profile_id);
-    for rel in CACHE_DIRS {
-        let p = udd.join(rel);
-        if p.is_dir() {
-            if let Err(e) = fs::remove_dir_all(&p) {
-                eprintln!("[launcher] slim: could not remove {}: {e}", p.display());
-            }
-        }
-    }
+    let _ = crate::cache_clean::clean_all(&udd);
 }
 
 async fn unlock(base: &str, token: &str, profile_id: &str, holder: &str) -> Result<()> {
@@ -2139,24 +2292,84 @@ pub async fn pull_everything() -> Result<usize> {
         fn drop(&mut self) { emit_progress(0, 0); }
     }
     let _finished = Finished;
-    let wanted: Vec<&RemoteProfileStatus> = remote
+    let wanted: Vec<String> = remote
         .iter()
         .filter(|r| !r.deleted && crate::profile::load_raw(&r.id).is_err())
+        .map(|r| r.id.clone())
         .collect();
     let total = wanted.len();
     let (mut pulled, mut failed) = (0usize, 0usize);
-    for (n, r) in wanted.iter().enumerate() {
-        emit_progress(n, total);
-        let Some(_guard) = try_begin(&r.id, "pull") else { continue };
-        match pull_profile(&base, &token, &r.id).await {
-            Ok(true) => pulled += 1,
-            Ok(false) => {}
+    // Pipelined download + sequential HDD extraction: download up to 2 bundles ahead over the
+    // network while a single sequential disk worker extracts them onto disk. This hides Tailscale
+    // latency completely without causing random-write head thrashing on spinning HDDs.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, Result<Option<axum::body::Bytes>>)>(2);
+    let dl_base = base.clone();
+    let dl_token = token.clone();
+    let producer = tokio::spawn(async move {
+        let c = client();
+        for id in wanted {
+            let res = async {
+                let resp = c
+                    .get(format!("{dl_base}/profiles/{id}/bundle"))
+                    .bearer_auth(&dl_token)
+                    .send()
+                    .await
+                    .context("download bundle")?;
+                if resp.status().as_u16() == 404 {
+                    return Ok(None);
+                }
+                if !resp.status().is_success() {
+                    anyhow::bail!("download rejected: {}", resp.status());
+                }
+                let b = resp.bytes().await.context("read bundle")?;
+                Ok(Some(b))
+            }
+            .await;
+            if tx.send((id, res)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut done = 0usize;
+    while let Some((id, dl_res)) = rx.recv().await {
+        emit_progress(done, total);
+        done += 1;
+        let Some(_guard) = try_begin(&id, "pull") else { continue };
+        match dl_res {
+            Ok(Some(bytes)) => {
+                let id_owned = id.clone();
+                let applied = tokio::task::spawn_blocking(move || {
+                    if store::user_data_root()
+                        .map(|r| crate::process::Tracker::user_data_in_use(&r.join(&id_owned)))
+                        .unwrap_or(false)
+                    {
+                        return Ok(false);
+                    }
+                    apply_bundle(&id_owned, &bytes)?;
+                    Ok::<bool, anyhow::Error>(true)
+                })
+                .await;
+                match applied {
+                    Ok(Ok(true)) => pulled += 1,
+                    Ok(Ok(false)) => {}
+                    Ok(Err(e)) => {
+                        failed += 1;
+                        slog!("first download {id}: {e:#}");
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        slog!("first download {id}: task failed: {e}");
+                    }
+                }
+            }
+            Ok(None) => {}
             Err(e) => {
                 failed += 1;
-                slog!("first download {}: {e:#}", r.id);
+                slog!("first download {id}: {e:#}");
             }
         }
     }
+    let _ = producer.await;
     emit_progress(total, total);
     let library = sync_library(&base, &token).await;
     slog!("first download: {pulled} of {total} profiles taken down{}{}", if failed > 0 { format!(", {failed} failed (the next round tries again)") } else { String::new() }, if library > 0 { format!("; {library} library items") } else { String::new() });
@@ -2562,7 +2775,11 @@ async fn push_profile(base: &str, token: &str, holder: &str, id: &str) -> Result
         return Err(denied(resp, "lock request").await);
     }
     let result: Result<()> = async {
-        let bytes = build_bundle(id).context("zip profile for upload")?;
+        let id_owned = id.to_string();
+        let bytes = tokio::task::spawn_blocking(move || build_bundle(&id_owned))
+            .await
+            .map_err(|e| anyhow::anyhow!("zip task failed: {e}"))?
+            .context("zip profile for upload")?;
         let put = c
             .put(format!("{base}/profiles/{id}/bundle"))
             .bearer_auth(token)
@@ -2598,15 +2815,21 @@ async fn pull_profile(base: &str, token: &str, id: &str) -> Result<bool> {
         anyhow::bail!("download rejected: {}", resp.status());
     }
     let bytes = resp.bytes().await.context("read bundle")?;
-    // A browser has this profile open — started by another copy of the app on this machine, which
-    // the running-check before this call cannot see. Writing the team's copy over its files under
-    // it tore the session out of a browser in use (it closed, or came back logged out).
-    if store::user_data_root().map(|r| crate::process::Tracker::user_data_in_use(&r.join(id))).unwrap_or(false) {
-        slog!("{id}: open in a browser on this machine — the team's newer copy is taken after it closes");
-        return Ok(false);
-    }
-    apply_bundle(id, &bytes)?;
-    Ok(true)
+    let id_owned = id.to_string();
+    let applied = tokio::task::spawn_blocking(move || -> Result<bool> {
+        // A browser has this profile open — started by another copy of the app on this machine, which
+        // the running-check before this call cannot see. Writing the team's copy over its files under
+        // it tore the session out of a browser in use (it closed, or came back logged out).
+        if store::user_data_root().map(|r| crate::process::Tracker::user_data_in_use(&r.join(&id_owned))).unwrap_or(false) {
+            slog!("{id_owned}: open in a browser on this machine — the team's newer copy is taken after it closes");
+            return Ok(false);
+        }
+        apply_bundle(&id_owned, &bytes)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("apply task failed: {e}"))??;
+    Ok(applied)
 }
 
 fn local_edit_time(id: &str) -> u64 {

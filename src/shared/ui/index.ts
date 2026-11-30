@@ -44,3 +44,4 @@ export { CountryFlag } from "./CountryFlag";
 export { Metric } from "./Metric";
 export { Topbar } from "./Topbar";
 export { SelectAllStrip } from "./SelectAllStrip";
+export { TableFooter, loadPageSize, savePageSize } from "./TableFooter";
