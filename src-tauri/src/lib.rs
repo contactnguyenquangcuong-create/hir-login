@@ -721,8 +721,18 @@ pub fn save_profile_core(
         }
     }
     // Every new desktop profile declares at least 1920 x 1080 (after the clamp above, which
-    // would otherwise bring it down to a small laptop's screen).
-    if is_new {
+    // would otherwise bring it down to a small laptop's screen). Also raise desktop screens when
+    // an existing mobile profile is switched back to desktop via the editor.
+    let switched_from_mobile = !is_new
+        && payload
+            .get("_meta")
+            .and_then(|m| m.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .and_then(|id| profile::load_raw(id).ok())
+            .map(|existing| profile::claims_mobile(&existing.config))
+            .unwrap_or(false);
+    if is_new || switched_from_mobile {
         if let Some(obj) = payload.as_object_mut() {
             enforce_min_screen(obj);
         }
@@ -2357,6 +2367,80 @@ fn profile_bulk_android_to_desktop(ids: Vec<String>, os: String) -> Result<Vec<B
         ensure_default_noise(&mut merged);
         stored.config = merged;
         stored.meta.gpu_preset_id = Some(tpl_id);
+        stored.meta.android_media = false;
+        match profile::save_raw(&mut stored) {
+            Ok(()) => out.push(BulkCreateItem { index: idx, ok: true, id: Some(id), error: None }),
+            Err(e) => out.push(fail(&e.to_string())),
+        }
+    }
+    Ok(out)
+}
+
+/// Switches any profile (whether currently Android, Windows, macOS, or Linux) to the requested
+/// target OS (`Windows` / `macOS` / `Linux` / `Android`, or blank = random desktop OS).
+/// Preserves logins/cookies (`user-data/<id>`), name, notes, folder, proxy, color, pin, and
+/// extensions; only replaces the fingerprint & hardware block.
+#[tauri::command]
+fn profile_switch_os(ids: Vec<String>, os: String) -> Result<Vec<BulkCreateItem>, String> {
+    let trimmed = os.trim().to_lowercase();
+    let want_os: Option<&'static str> = if trimmed.is_empty() || trimmed == "auto" {
+        None
+    } else if trimmed.starts_with("win") {
+        Some("Windows")
+    } else if trimmed.starts_with("mac") || trimmed == "osx" || trimmed == "darwin" {
+        Some("macOS")
+    } else if trimmed.starts_with("android") || trimmed == "mobile" || trimmed == "phone" {
+        Some("Android")
+    } else if trimmed.starts_with("linux") {
+        Some("Linux")
+    } else {
+        return Err("hệ điều hành chỉ nhận Windows / macOS / Linux / Android".into());
+    };
+    let fps = fingerprints::list_all().map_err(|e| e.to_string())?;
+    let candidates: Vec<&fingerprints::LibraryEntry> = match want_os {
+        Some("Android") => fps
+            .iter()
+            .filter(|f| {
+                let p = f.platform.to_ascii_lowercase();
+                p.starts_with("android") || p.starts_with("linux arm")
+            })
+            .collect(),
+        other => fingerprint_candidates(&fps, other),
+    };
+    if candidates.is_empty() {
+        return Err(format!("thư viện chưa có fingerprint {}", want_os.unwrap_or("nào")));
+    }
+    let is_target_android = want_os == Some("Android");
+    let mut out = Vec::new();
+    for (idx, id) in ids.into_iter().enumerate() {
+        let fail = |e: &str| BulkCreateItem { index: idx, ok: false, id: Some(id.clone()), error: Some(e.to_string()) };
+        let mut stored = match profile::load_raw(&id) {
+            Ok(s) => s,
+            Err(e) => { out.push(fail(&e.to_string())); continue; }
+        };
+        if process::Tracker::shared().is_running(&id) {
+            out.push(fail("đang chạy — hãy đóng profile trước"));
+            continue;
+        }
+        let tpl_id = candidates[random_index(&id, idx, candidates.len())].id.clone();
+        let mut merged = match merge_library_fingerprint(&tpl_id) {
+            Ok(m) => m,
+            Err(e) => { out.push(fail(&e)); continue; }
+        };
+        merged.remove("_meta");
+        for k in ["name", "notes"] {
+            if let Some(v) = stored.config.get(k) { merged.insert(k.into(), v.clone()); }
+        }
+        enrich_new_config(None, &mut merged);
+        if !is_target_android {
+            enforce_min_screen(&mut merged);
+        }
+        ensure_default_noise(&mut merged);
+        stored.config = merged;
+        stored.meta.gpu_preset_id = Some(tpl_id);
+        if !is_target_android {
+            stored.meta.android_media = false;
+        }
         match profile::save_raw(&mut stored) {
             Ok(()) => out.push(BulkCreateItem { index: idx, ok: true, id: Some(id), error: None }),
             Err(e) => out.push(fail(&e.to_string())),
@@ -2734,17 +2818,23 @@ fn enrich_picks_for_preset(preset_id: String) -> Result<PresetEnrichPicks, Strin
         .get("navigator")
         .and_then(|v| v.as_object())
         .ok_or("internal: navigator missing after randomize")?;
+    let src_nav = entry.payload.get("navigator").and_then(|v| v.as_object());
+    let src_ch = entry.payload.get("client_hints").and_then(|v| v.as_object());
     let cores = nav
         .get("hardware_concurrency")
         .and_then(|v| v.as_u64())
-        .ok_or("internal: hardware_concurrency missing")? as u32;
+        .or_else(|| src_nav.and_then(|n| n.get("hardware_concurrency")).and_then(|v| v.as_u64()))
+        .unwrap_or(8) as u32;
     let mem = nav
         .get("device_memory")
         .and_then(|v| v.as_u64())
-        .ok_or("internal: device_memory missing")? as u32;
+        .or_else(|| src_nav.and_then(|n| n.get("device_memory")).and_then(|v| v.as_f64()).map(|f| f.round().max(1.0) as u64))
+        .unwrap_or(4) as u32;
     let pv = nav
         .get("platform_version")
         .and_then(|v| v.as_str())
+        .or_else(|| src_ch.and_then(|c| c.get("platform_version")).and_then(|v| v.as_str()))
+        .or_else(|| src_nav.and_then(|n| n.get("platform_version")).and_then(|v| v.as_str()))
         .map(|s| s.to_string());
     Ok(PresetEnrichPicks {
         hardware_concurrency: cores,
@@ -4529,6 +4619,7 @@ pub fn run() {
             proxy_bulk_parse,
             cookies_import_text,
             profile_bulk_android_to_desktop,
+            profile_switch_os,
             proxy_bulk_save,
             launch,
             settings_get,

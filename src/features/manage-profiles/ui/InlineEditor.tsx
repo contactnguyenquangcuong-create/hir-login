@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { Button, SegmentControl, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
@@ -22,7 +22,7 @@ import type { ProfileForm, GeoMode, WebRtcMode } from "../../../entities/profile
 import type { FingerprintEntry } from "../../../entities/fingerprint";
 import { fingerprintGet } from "../../../entities/fingerprint";
 import type { ProxyEntry } from "../../../entities/proxy";
-import { enrichPicksForPreset, claimsMobile } from "../../../entities/profile";
+import { enrichPicksForPreset, claimsMobile, useProfile } from "../../../entities/profile";
 import { useGpuCompat } from "../../../shared/model/gpuCompat";
 import { IncompatibleWarningModal } from "../../gpu-compat";
 import { useT } from "../../../shared/i18n";
@@ -67,17 +67,37 @@ export function InlineEditor({
   const t = useT();
   const f = draft;
   const folderChoices = useFolderChoices(f.folder);
-  const u = <K extends keyof ProfileForm>(k: K, v: ProfileForm[K]) => setDraft({ ...f, [k]: v });
+  // Always merge onto the latest store draft so typing never overwrites an async GPU/OS switch.
+  const u = <K extends keyof ProfileForm>(k: K, v: ProfileForm[K]) => {
+    const cur = useProfile.getState().draft ?? f;
+    setDraft({ ...cur, [k]: v });
+  };
 
-  // OS filter init from bound fingerprint's platform; new profile uses host OS.
+  // Derive the profile's actual OS: mobile UA first (survives stale/missing gpu_preset_id after
+  // sync), then bound library preset, then UA desktop sniff, finally host OS for brand-new drafts.
+  const actualOsOf = (form: ProfileForm): string => {
+    if (claimsMobile(form)) return "Android";
+    const fp = fingerprints.find((x) => x.id === form.gpu_preset_id);
+    if (fp) return osIdFor(fp.platform as string);
+    if (form.id) {
+      const ua = (form.user_agent || "").toLowerCase();
+      if (ua.includes("windows")) return "Windows";
+      if (ua.includes("mac os x") || ua.includes("macintosh")) return "macOS";
+      if (ua.includes("linux")) return "Linux";
+    }
+    return HOST_OS;
+  };
+
   const currentFp = fingerprints.find((x) => x.id === f.gpu_preset_id);
-  const [osFilter, setOsFilter] = useState<string>(
-    currentFp ? osIdFor(currentFp.platform as string) : HOST_OS
-  );
+  const [osFilter, setOsFilter] = useState<string>(() => actualOsOf(f));
   const gpusForOs = useMemo(
     () => fingerprints.filter((fp) => matchesOs(fp.platform, osFilter)),
     [fingerprints, osFilter],
   );
+  // Monotonic token to drop out-of-order async setGpu resolutions (e.g. initial Windows snap
+  // resolving after the operator already clicked Android).
+  const gpuReqRef = useRef(0);
+  const [gpuBusy, setGpuBusy] = useState(false);
 
   // "auto" first, then zones from west to east so a region is easy to find by offset.
   const tzOptions = useMemo(
@@ -113,33 +133,58 @@ export function InlineEditor({
   const [pendingGpu, setPendingGpu] = useState<string | null>(null);
 
   const setGpu = async (id: string) => {
-    if (!fingerprints.some((x) => x.id === id)) return;
-    // The bulk `fingerprints` list carries no payload (kept light for speed
-    // with large libraries) — fetch this one entry's full config directly.
-    const fp = await fingerprintGet(id);
-    const nav = fp?.payload?.navigator ?? {};
-    // Ask Rust for the same hw + platform_version triplet save uses.
-    let picks: { hardware_concurrency?: number; device_memory?: number; platform_version?: string } = {};
+    const entry = fingerprints.find((x) => x.id === id);
+    if (!entry) return;
+    const reqId = ++gpuReqRef.current;
+    setGpuBusy(true);
     try {
-      picks = await enrichPicksForPreset(id);
-    } catch {
-      // Fall back to preset's nav defaults if Rust enrich fails.
+      // The bulk `fingerprints` list carries no payload (kept light for speed
+      // with large libraries) — fetch this one entry's full config directly.
+      const fp = await fingerprintGet(id);
+      if (reqId !== gpuReqRef.current) return;
+      const nav = fp?.payload?.navigator ?? {};
+      // Ask Rust for the same hw + platform_version triplet save uses.
+      let picks: { hardware_concurrency?: number; device_memory?: number; platform_version?: string } = {};
+      try {
+        picks = await enrichPicksForPreset(id);
+      } catch {
+        // Fall back to preset's nav defaults if Rust enrich fails.
+      }
+      if (reqId !== gpuReqRef.current) return;
+      // Merge onto the latest draft in store rather than stale render closure `f`.
+      const cur = useProfile.getState().draft ?? f;
+      const nextUa = nav.user_agent ?? cur.user_agent;
+      const prevOs = actualOsOf(cur);
+      const nextOs = osIdFor(entry.platform as string);
+      const osChanged = prevOs !== nextOs || claimsMobile(cur) !== claimsMobile({ user_agent: nextUa });
+      setDraft({
+        ...cur,
+        gpu_preset_id: id,
+        hardware_concurrency: picks.hardware_concurrency ?? nav.hardware_concurrency ?? cur.hardware_concurrency,
+        device_memory: picks.device_memory ?? nav.device_memory ?? cur.device_memory,
+        // Never leak the previous OS's platform_version (e.g. Windows "15.0.0") onto Android.
+        platform_version: picks.platform_version ?? "",
+        user_agent: nextUa,
+        ...(osChanged ? { screen_w: 0, screen_h: 0, android_media: false } : {}),
+      });
+    } finally {
+      if (reqId === gpuReqRef.current) setGpuBusy(false);
     }
-    // Going from a phone to a computer (or back) leaves behind what only made sense for the other:
-    // the screen size the form still holds (a phone's, kept as "the operator's choice" and written
-    // over the new template's own) and the "answers media questions the Android way" switch. That
-    // is why a profile switched back to a computer kept looking like a phone.
-    const nextUa = nav.user_agent ?? f.user_agent;
-    const kindChanged = claimsMobile(f) !== claimsMobile({ user_agent: nextUa });
-    setDraft({
-      ...f,
-      gpu_preset_id: id,
-      hardware_concurrency: picks.hardware_concurrency ?? nav.hardware_concurrency ?? f.hardware_concurrency,
-      device_memory: picks.device_memory ?? nav.device_memory ?? f.device_memory,
-      platform_version: picks.platform_version ?? f.platform_version,
-      user_agent: nextUa,
-      ...(kindChanged ? { screen_w: 0, screen_h: 0, android_media: false } : {}),
-    });
+  };
+
+  // Pick a sensible preset for `os`: prefer host-compatible GPUs for desktop, and real
+  // portrait handsets (without `-vN` desktop-screen variants) for Android.
+  const pickPresetForOs = (os: string): FingerprintEntry | undefined => {
+    const base = fingerprints.filter((g) => matchesOs(g.platform, os));
+    if (base.length === 0) return undefined;
+    if (os === "Android") {
+      const phones = base.filter((g) => !/-v\d+$/.test(g.id));
+      const pool = phones.length > 0 ? phones : base;
+      return pool[Math.floor(Math.random() * pool.length)];
+    }
+    const fitting = base.filter((g) => compatById[g.id]?.compatible !== false);
+    const pool = fitting.length > 0 ? fitting : base;
+    return pool[Math.floor(Math.random() * pool.length)];
   };
 
   // Snap unknown / empty gpu_preset_id to a random GPU of the active OS.
@@ -149,11 +194,8 @@ export function InlineEditor({
     if (fingerprints.length === 0) return;
     const exists = fingerprints.some((g) => g.id === f.gpu_preset_id);
     if (!exists) {
-      const base = gpusForOs.length > 0 ? gpusForOs : fingerprints;
-      const fitting = base.filter((g) => compatById[g.id]?.compatible !== false);
-      const pool = fitting.length > 0 ? fitting : base;
-      const pick = pool[Math.floor(Math.random() * pool.length)];
-      if (pick) setGpu(pick.id);
+      const pick = pickPresetForOs(osFilter) ?? fingerprints[0];
+      if (pick) void setGpu(pick.id);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fingerprints, osFilter, f.gpu_preset_id]);
@@ -171,14 +213,14 @@ export function InlineEditor({
 
   const pickOs = (os: string) => {
     setOsFilter(os);
-    // Switch GPU to first of new OS if current doesn't match — also when the bound preset is not
-    // in the library any more, where the user agent still says what the profile is now.
-    const mismatch = currentFp
-      ? !matchesOs(currentFp.platform, os)
-      : claimsMobile(f) !== (os === "Android");
+    // Switch GPU whenever the bound preset is missing, disagrees with `os`, or the profile's
+    // live UA/mobile flags disagree with `os` (e.g. stale desktop gpu_preset_id on an Android profile).
+    const mismatch = !currentFp
+      || !matchesOs(currentFp.platform, os)
+      || actualOsOf(f) !== os;
     if (mismatch) {
-      const first = fingerprints.find((g) => matchesOs(g.platform, os));
-      if (first) setGpu(first.id);
+      const pick = pickPresetForOs(os);
+      if (pick) void setGpu(pick.id);
     }
   };
 
@@ -193,7 +235,7 @@ export function InlineEditor({
         </span>
         <div className="flex flex-none gap-2.5">
           <Button variant="neutral" mode="stroke" size="small" onClick={onCancel}>{t("inlineEditor.cancel")}</Button>
-          <Button variant="primary" mode="filled" size="small" onClick={onSave}>
+          <Button variant="primary" mode="filled" size="small" isLoading={gpuBusy} disabled={gpuBusy} onClick={onSave}>
             {f.id ? t("inlineEditor.saveChanges") : t("inlineEditor.createProfile")}
           </Button>
         </div>

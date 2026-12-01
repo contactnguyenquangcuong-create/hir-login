@@ -1422,6 +1422,7 @@ fn normalize_platform(p: &str) -> String {
         "windows" | "win" => "Windows".into(),
         "linux" => "Linux".into(),
         "mac" | "macos" | "osx" | "darwin" => "macOS".into(),
+        "android" | "mobile" | "phone" => "Android".into(),
         other => other.to_string(),
     }
 }

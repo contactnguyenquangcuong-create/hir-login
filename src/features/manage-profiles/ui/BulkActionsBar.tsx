@@ -20,6 +20,7 @@ export function BulkActionsBar() {
   const bulkStop = useProfile((s) => s.bulkStop);
   const bulkDelete = useProfile((s) => s.bulkDelete);
   const bulkAndroidToDesktop = useProfile((s) => s.bulkAndroidToDesktop);
+  const switchOs = useProfile((s) => s.switchOs);
   const bulkUnbindProxy = useProfile((s) => s.bulkUnbindProxy);
   const bulkExportCookies = useProfile((s) => s.bulkExportCookies);
   const [importing, setImporting] = useState(false);
@@ -81,6 +82,11 @@ export function BulkActionsBar() {
       )}
       <Button variant="neutral" mode="stroke" className="pr-2" size="2xsmall" onClick={bulkExportCookies}>{t("bulkActionsBar.exportCookies")}</Button>
       <Button variant="neutral" mode="stroke" className="pr-2" size="2xsmall" onClick={() => setImporting(true)}>{t("bulkActionsBar.importCookies")}</Button>
+      {canEdit(role, configured) && (
+        <Button variant="neutral" mode="stroke" className="pr-2" size="2xsmall" onClick={() => switchOs([...selectedIds])}>
+          Đổi hệ điều hành
+        </Button>
+      )}
       {androidCount > 0 && canEdit(role, configured) && (
         <Button variant="neutral" mode="stroke" className="pr-2" size="2xsmall" onClick={bulkAndroidToDesktop}>
           Đổi {androidCount} Android sang máy tính

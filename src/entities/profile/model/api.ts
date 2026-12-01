@@ -7,6 +7,8 @@ export const profileSave = (payload: any) => invoke<ProfileMeta>("profile_save",
 export const profileDelete = (id: string) => invoke("profile_delete", { id });
 export const profileBulkAndroidToDesktop = (ids: string[], os: string) =>
   invoke<{ index: number; ok: boolean; id: string | null; error: string | null }[]>("profile_bulk_android_to_desktop", { ids, os });
+export const profileSwitchOs = (ids: string[], os: string) =>
+  invoke<{ index: number; ok: boolean; id: string | null; error: string | null }[]>("profile_switch_os", { ids, os });
 export interface CloneResult {
   profile: ProfileMeta;
   /** Cookies copied over; null when the clone was made without them. */

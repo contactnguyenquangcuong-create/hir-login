@@ -35,6 +35,7 @@ export function ProfileRow({ profile, proxy, onMenu }: {
   const setQuickEdit = useProfile((s) => s.setQuickEdit);
   const setFolderModal = useProfile((s) => s.setFolderModal);
   const setProfileFolder = useProfile((s) => s.setProfileFolder);
+  const switchOs = useProfile((s) => s.switchOs);
   const exportCookies = useProfile((s) => s.exportCookies);
   const importCookies = useProfile((s) => s.importCookies);
 
@@ -48,6 +49,7 @@ export function ProfileRow({ profile, proxy, onMenu }: {
     { label: isRunning ? t("profileRow.menuStop") : t("profileRow.menuLaunch"), onClick: () => startStop(p) },
     ...(isRunning ? [{ label: t("profileRow.menuShowWindow"), onClick: () => { profileShowWindow(p.id).catch(() => {}); } }] : []),
     { label: t("profileRow.menuEdit"), onClick: () => expand(p.id) },
+    { label: "Đổi hệ điều hành…", onClick: () => switchOs([p.id]) },
     { label: t("profileRow.menuClone"), onClick: () => cloneProfile(p.id) },
     { label: t("profileRow.menuCloneWithCookies"), onClick: () => cloneProfile(p.id, true) },
     { label: p.pinned ? t("profileRow.menuUnpin") : t("profileRow.menuPin"), onClick: () => togglePin(p) },

@@ -14,7 +14,7 @@ import { proxyList, type ProxyEntry } from "../../proxy";
 import { fingerprintList, fingerprintGet, type FingerprintEntry } from "../../fingerprint";
 import type { ProfileMeta, ProfileForm } from "../model/types";
 import {
-  profileList, profileGet, profileSave, profileDelete, profileClone, profileBulkAndroidToDesktop,
+  profileList, profileGet, profileSave, profileDelete, profileClone, profileBulkAndroidToDesktop, profileSwitchOs,
   profileSetPin, profileSetFolder, profileBindProxy,
   profileExportFolder, profileImportFolder, syncActivity, syncKick,
   profileCreateFromTemplate, processList, processKill, launch, syncLaunch,
@@ -258,6 +258,8 @@ export type ProfileStore = {
   /** Same, for every Android profile there is. */
   androidToDesktopAll: () => Promise<void>;
   convertAndroid: (ids: string[]) => Promise<void>;
+  /** Switches any profile(s) to Windows / macOS / Linux / Android while keeping cookies/logins intact. */
+  switchOs: (ids: string[]) => Promise<void>;
   bulkExport: () => Promise<void>;
   /** Selected profiles' cookies → one file each in a picked folder. */
   bulkExportCookies: () => Promise<void>;
@@ -862,6 +864,34 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       if (ok > 0) toast.ok(`Đã đổi ${ok} profile sang máy tính${fail.length ? `, ${fail.length} lỗi` : ""}`);
       if (fail.length > 0) toast.err(fail.map((f) => f.error).filter(Boolean).slice(0, 3).join("; "));
       if (fail.length === 0) get().clearSelected();
+    } catch (e) { toast.err(String(e)); }
+  },
+
+  switchOs: async (ids) => {
+    if (ids.length === 0) return;
+    const os = await confirmModal({
+      title: ids.length === 1 ? "Đổi hệ điều hành profile" : `Đổi hệ điều hành ${ids.length} profile`,
+      message:
+        "Chọn hệ điều hành mới. Tài khoản đã đăng nhập (cookie/phiên), tên, ghi chú, thư mục, proxy và màu đều được giữ nguyên; chỉ tạo lại vân tay (fingerprint) và cấu hình phần cứng theo hệ điều hành mới. Hãy đóng profile trước nếu đang chạy.",
+      buttons: [
+        { label: "Huỷ", value: "cancel" },
+        { label: "Windows", value: "Windows", primary: true },
+        { label: "macOS", value: "macOS" },
+        { label: "Linux", value: "Linux" },
+        { label: "Android", value: "Android" },
+      ],
+    });
+    if (os == null || os === "cancel") return;
+    try {
+      const res = await profileSwitchOs(ids, String(os));
+      const ok = res.filter((r) => r.ok).length;
+      const fail = res.filter((r) => !r.ok);
+      get().reload();
+      storeBus.emit("profiles");
+      void syncKick().catch(() => {});
+      if (ok > 0) toast.ok(`Đã đổi ${ok} profile sang ${os}${fail.length ? `, ${fail.length} lỗi` : ""}`);
+      if (fail.length > 0) toast.err(fail.map((f) => f.error).filter(Boolean).slice(0, 3).join("; "));
+      if (fail.length === 0 && ids.length > 1) get().clearSelected();
     } catch (e) { toast.err(String(e)); }
   },
 

@@ -117,6 +117,32 @@ fn folder_stamp(dir: &Path) -> Result<u64> {
     Ok(h.finish())
 }
 
+/// Upstream variant generators created `android-*-v1..v5` files with desktop
+/// landscape monitors (1536x864, 3440x1440, etc.) and stripped Chrome brand
+/// hints. Exclude those broken variants from library listings/pickers while
+/// keeping `get(id)` working for any legacy profile that still references one.
+fn is_corrupted_android_variant(id: &str, p: &Value) -> bool {
+    let plat = p
+        .get("navigator")
+        .and_then(|n| n.get("platform"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let is_android = plat.eq_ignore_ascii_case("android")
+        || plat.to_ascii_lowercase().starts_with("linux arm");
+    if !is_android {
+        return false;
+    }
+    let has_v_suffix = id
+        .rsplit_once("-v")
+        .is_some_and(|(_, tail)| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()));
+    if !has_v_suffix {
+        return false;
+    }
+    let w = p.get("screen").and_then(|s| s.get("width")).and_then(|v| v.as_i64()).unwrap_or(0);
+    let h = p.get("screen").and_then(|s| s.get("height")).and_then(|v| v.as_i64()).unwrap_or(0);
+    w > h && w >= 1024
+}
+
 pub fn list_all() -> Result<Vec<LibraryEntry>> {
     // Pure filesystem read.  Everything in
     //   $CONFIG/hir-login/fingerprints/*.json
@@ -144,6 +170,9 @@ pub fn list_all() -> Result<Vec<LibraryEntry>> {
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         if let Some(mut e) = read_entry(&entry.path())? {
+            if is_corrupted_android_variant(&e.id, &e.payload) {
+                continue;
+            }
             e.payload = Value::Null;
             out.push(e);
         }

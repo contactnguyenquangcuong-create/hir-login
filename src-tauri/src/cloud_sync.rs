@@ -1382,6 +1382,9 @@ fn apply_bundle_inner(id: &str, bytes: &[u8], keep_local_session: bool) -> Resul
                 }
                 local.meta.color = remote.meta.color.clone();
                 local.meta.android_media = remote.meta.android_media;
+                if remote.meta.gpu_preset_id.is_some() {
+                    local.meta.gpu_preset_id = remote.meta.gpu_preset_id.clone();
+                }
                 bundle_proxy_at = remote.meta.proxy_at;
                 // The time zone, language and location "auto" came out as travel with the profile:
                 // the newer pin wins, so every machine shows the same ones.
