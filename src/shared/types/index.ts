@@ -5,6 +5,7 @@ export type Section =
   | "proxyshard"
   | "fingerprints"
   | "extensions"
+  | "plugins"
   | "bookmarks"
   | "folders"
   | "automation"

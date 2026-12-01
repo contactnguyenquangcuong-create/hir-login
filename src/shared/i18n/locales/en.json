@@ -1801,5 +1801,20 @@
   "bulkCookies.close": "Done",
   "bulkCookies.imported": "imported {n} cookies",
   "bulkCookies.done": "Imported {n} cookies into {p} profiles",
-  "bulkCookies.failed": "{n} profiles failed"
+  "bulkCookies.failed": "{n} profiles failed",
+  "sidebar.navPlugins": "Plugins",
+  "plugins.crumbLibrary": "Library",
+  "plugins.crumbPlugins": "Plugins",
+  "plugins.title": "Plugins",
+  "plugins.subtitle": "Built-in Hir-Login plugins that run locally right inside the app.",
+  "plugins.colName": "Plugin name",
+  "plugins.colDesc": "Description",
+  "plugins.colAction": "Action",
+  "plugins.open": "Open",
+  "plugins.back": "Back to Plugins",
+  "plugins.runningBadge": "Running · {n} port(s)",
+  "plugins.ipv6Name": "IPv6 Generator Tool",
+  "plugins.ipv6Desc": "Generate thousands of IPv6 addresses on this device, bind them to the adapter, and serve them as local HTTP proxies",
+  "plugins.outlookName": "Outlook OAuth2 Mail Reader",
+  "plugins.outlookDesc": "Read Outlook/Hotmail inbox and message bodies via OAuth2 (refresh token), filter by subject and sender"
 }

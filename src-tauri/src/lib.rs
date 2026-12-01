@@ -47,6 +47,8 @@ mod partners;
 mod orphans;
 mod ext_cleanup;
 mod cache_clean;
+mod plugin_ipv6;
+mod plugin_outlook;
 
 use serde_json::Value;
 
@@ -88,6 +90,119 @@ pub fn notify_store_changed(kind: &str) {
     if let Some(w) = main_window() {
         let _ = w.emit("store-changed", kind);
     }
+}
+
+// ---- Built-in Plugins (IPv6 & Outlook OAuth2) ----
+
+#[derive(serde::Serialize)]
+struct Ipv6GenerateReply {
+    prefix: String,
+    prefix_len: u8,
+    ips: Vec<String>,
+}
+
+#[tauri::command]
+async fn plugin_ipv6_env() -> Result<plugin_ipv6::Ipv6EnvInfo, String> {
+    plugin_ipv6::detect_env().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn plugin_ipv6_generate(
+    prefix: String,
+    prefix_len: u8,
+    count: usize,
+) -> Result<Ipv6GenerateReply, String> {
+    let (norm_prefix, norm_len, ips) =
+        plugin_ipv6::generate_addresses(&prefix, prefix_len, count).map_err(|e| e.to_string())?;
+    Ok(Ipv6GenerateReply {
+        prefix: norm_prefix,
+        prefix_len: norm_len,
+        ips,
+    })
+}
+
+#[tauri::command]
+async fn plugin_ipv6_apply(
+    interface: String,
+    prefix_len: u8,
+    ips: Vec<String>,
+) -> Result<usize, String> {
+    plugin_ipv6::apply_to_interface(interface, prefix_len, ips)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plugin_ipv6_remove(
+    interface: Option<String>,
+    ips: Vec<String>,
+) -> Result<usize, String> {
+    plugin_ipv6::remove_from_interface(interface, ips)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plugin_ipv6_proxy_start(
+    ips: Vec<String>,
+    bind_host: String,
+    start_port: u16,
+    mode: String,
+    username: String,
+    password: String,
+) -> Result<plugin_ipv6::Ipv6ProxyStatus, String> {
+    plugin_ipv6::start_proxy_pool(ips, bind_host, start_port, mode, username, password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn plugin_ipv6_proxy_stop() -> plugin_ipv6::Ipv6ProxyStatus {
+    plugin_ipv6::stop_proxy_pool();
+    plugin_ipv6::proxy_status()
+}
+
+#[tauri::command]
+fn plugin_ipv6_proxy_status() -> plugin_ipv6::Ipv6ProxyStatus {
+    plugin_ipv6::proxy_status()
+}
+
+#[tauri::command]
+fn plugin_ipv6_import_proxies(items: Vec<plugin_ipv6::Ipv6ProxyItem>) -> Result<usize, String> {
+    let mut imported = 0usize;
+    for item in items {
+        let host = if item.host == "0.0.0.0" {
+            "127.0.0.1".to_string()
+        } else {
+            item.host
+        };
+        let entry = proxy::ProxyEntry {
+            id: String::new(),
+            name: format!("IPv6 :{}", item.port),
+            kind: proxy::ProxyKind::Http,
+            host,
+            port: item.port,
+            username: item.username,
+            password: item.password,
+            country: String::new(),
+            notes: format!("IPv6 {}", item.ipv6),
+        };
+        proxy::upsert_dedup(entry).map_err(|e| e.to_string())?;
+        imported += 1;
+    }
+    if imported > 0 {
+        notify_store_changed("proxies");
+    }
+    Ok(imported)
+}
+
+#[tauri::command]
+async fn plugin_outlook_fetch(
+    req: plugin_outlook::OutlookFetchRequest,
+) -> Result<plugin_outlook::OutlookFetchResult, String> {
+    plugin_outlook::fetch_messages(req)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ---- MCP server download ----
@@ -4706,6 +4821,15 @@ pub fn run() {
             cookies_import_many,
             cookies_import,
             mcp_download,
+            plugin_ipv6_env,
+            plugin_ipv6_generate,
+            plugin_ipv6_apply,
+            plugin_ipv6_remove,
+            plugin_ipv6_proxy_start,
+            plugin_ipv6_proxy_stop,
+            plugin_ipv6_proxy_status,
+            plugin_ipv6_import_proxies,
+            plugin_outlook_fetch,
             runtime::runtime_status,
             runtime::runtime_install,
             runtime::launcher_update_check,
@@ -4955,6 +5079,9 @@ pub fn run() {
                 // nothing on its own in that case.
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => show_main_window(app_handle),
+                tauri::RunEvent::Exit => {
+                    plugin_ipv6::stop_proxy_pool();
+                }
                 _ => {}
             }
         });

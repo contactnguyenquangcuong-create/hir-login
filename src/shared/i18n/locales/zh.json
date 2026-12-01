@@ -1801,5 +1801,20 @@
   "bulkCookies.close": "完成",
   "bulkCookies.imported": "已导入 {n} 个 Cookie",
   "bulkCookies.done": "已向 {p} 个配置文件导入 {n} 个 Cookie",
-  "bulkCookies.failed": "{n} 个配置文件失败"
+  "bulkCookies.failed": "{n} 个配置文件失败",
+  "sidebar.navPlugins": "Plugins",
+  "plugins.crumbLibrary": "库",
+  "plugins.crumbPlugins": "Plugins",
+  "plugins.title": "Plugins",
+  "plugins.subtitle": "Hir-Login 内置插件，直接在本机独立运行。",
+  "plugins.colName": "插件名称",
+  "plugins.colDesc": "描述",
+  "plugins.colAction": "操作",
+  "plugins.open": "打开",
+  "plugins.back": "返回插件列表",
+  "plugins.runningBadge": "运行中 · {n} 端口",
+  "plugins.ipv6Name": "IPv6 生成工具",
+  "plugins.ipv6Desc": "在本机生成数千个 IPv6 地址，绑定到网卡并作为本地 HTTP 代理输出",
+  "plugins.outlookName": "Outlook OAuth2 邮件读取",
+  "plugins.outlookDesc": "通过 OAuth2（refresh token）读取 Outlook/Hotmail 邮件列表与正文，支持按主题和发件人筛选"
 }

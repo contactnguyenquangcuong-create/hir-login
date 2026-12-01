@@ -55,6 +55,14 @@ import {
   WorkflowSquare03Icon,
   CloudSavingDone01Icon,
   CloudOffIcon,
+  Plug01Icon,
+  Mail01Icon,
+  MailOpenIcon,
+  HierarchySquare01Icon,
+  ArrowLeft01Icon,
+  UserIcon,
+  InboxIcon,
+  Tick01Icon,
 } from "@hugeicons/core-free-icons";
 import type { ComponentProps } from "react";
 
@@ -75,6 +83,7 @@ export const NavSettingsIcon = make(Settings01Icon);
 export const DocsIcon = make(BookOpen01Icon);
 export const NavPatchLogIcon = make(SparklesIcon);
 export const NavExtensionsIcon = make(PuzzleIcon);
+export const NavPluginsIcon = make(Plug01Icon);
 export const NavBookmarksIcon = make(Bookmark02Icon);
 export const NavTrashIcon = make(Delete03Icon);
 export const NavAutomationIcon = make(WorkflowSquare03Icon);
@@ -121,6 +130,13 @@ export const RestoreIcon = make(ArchiveRestoreIcon);
 export const FilterIcon = make(HugeFilterIcon);
 export const CloseIcon = make(Cancel01Icon);
 export const PauseIcon = make(HugePauseIcon);
+export const MailIcon = make(Mail01Icon);
+export const MailOpenAppIcon = make(MailOpenIcon);
+export const NetworkTopologyIcon = make(HierarchySquare01Icon);
+export const ArrowLeftIcon = make(ArrowLeft01Icon);
+export const UserAppIcon = make(UserIcon);
+export const InboxAppIcon = make(InboxIcon);
+export const CheckIcon = make(Tick01Icon);
 
 export function ShardLogo() {
   return (

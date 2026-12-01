@@ -7,6 +7,7 @@ import {
   RouteIcon,
   NavSettingsIcon,
   NavExtensionsIcon,
+  NavPluginsIcon,
   NavBookmarksIcon,
   FolderIcon,
   NavTrashIcon,
@@ -57,6 +58,7 @@ export function Sidebar() {
       items: [
         { id: "proxies", label: t("sidebar.navProxies"), svg: <RouteIcon className="size-[18px]" /> },
         { id: "extensions", label: t("sidebar.navExtensions"), svg: <NavExtensionsIcon className="size-[18px]" /> },
+        { id: "plugins", label: t("sidebar.navPlugins"), svg: <NavPluginsIcon className="size-[18px]" /> },
         { id: "bookmarks", label: t("sidebar.navBookmarks"), svg: <NavBookmarksIcon className="size-[18px]" /> },
       ],
     },

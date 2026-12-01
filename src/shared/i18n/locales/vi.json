@@ -1801,5 +1801,20 @@
   "bulkCookies.close": "Xong",
   "bulkCookies.imported": "đã nhập {n} cookie",
   "bulkCookies.done": "Đã nhập {n} cookie vào {p} profile",
-  "bulkCookies.failed": "{n} profile nhập lỗi"
+  "bulkCookies.failed": "{n} profile nhập lỗi",
+  "sidebar.navPlugins": "Plugins",
+  "plugins.crumbLibrary": "Thư viện",
+  "plugins.crumbPlugins": "Plugins",
+  "plugins.title": "Plugins",
+  "plugins.subtitle": "Các plugin tích hợp sẵn của Hir-Login, chạy độc lập trực tiếp trên máy của bạn.",
+  "plugins.colName": "Tên plugin",
+  "plugins.colDesc": "Mô tả",
+  "plugins.colAction": "Thao tác",
+  "plugins.open": "Mở",
+  "plugins.back": "Quay lại danh sách Plugins",
+  "plugins.runningBadge": "Đang chạy · {n} cổng",
+  "plugins.ipv6Name": "Công cụ tạo IPv6",
+  "plugins.ipv6Desc": "Tạo hàng ngàn IPv6 trên thiết bị, gắn lên card mạng và phát thành Proxy HTTP cục bộ",
+  "plugins.outlookName": "Đọc mail Outlook OAuth2",
+  "plugins.outlookDesc": "Đọc danh sách và nội dung mail Outlook/Hotmail qua OAuth2 (refresh token), lọc theo tiêu đề và người gửi"
 }

@@ -12,6 +12,7 @@ import { BrowsersPage } from "../pages/browsers";
 import { ProxiesPage } from "../pages/proxies";
 import { ProxyShardPage } from "../pages/proxyshard";
 import { ExtensionsPage } from "../pages/extensions";
+import { PluginsPage } from "../pages/plugins";
 import { BookmarksPage } from "../pages/bookmarks";
 import { FoldersPage } from "../pages/folders";
 import { AutomationPage } from "../pages/automation";
@@ -47,6 +48,7 @@ export function App() {
               {/* Kept mounted while another page is open: coming back is instant and an
                   unfinished "new profile" form is still there. */}
               <div className={section === "browsers" ? "" : "hidden"}><BrowsersPage /></div>
+              <div className={section === "plugins" ? "" : "hidden"}><PluginsPage /></div>
               {section === "proxies" && <ProxiesPage />}
               {section === "proxyshard" && <ProxyShardPage />}
               {section === "extensions" && <ExtensionsPage />}

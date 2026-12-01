@@ -1,6 +1,6 @@
 [package]
 name = "Hir-Login"
-version = "0.2.58"
+version = "0.2.59"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -81,6 +81,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Self-bootstrapping runtime: zip extraction of the chrome bundle
 # downloaded from Cloudflare R2 on first launch (src/runtime.rs).
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# TLS client for the built-in Outlook OAuth2 IMAP XOAUTH2 plugin (already in Cargo.lock).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 
 # Per-profile window icon: superellipse + text. Pure Rust, no C deps.
 tiny-skia = "0.11"

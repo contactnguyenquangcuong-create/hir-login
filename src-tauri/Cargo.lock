@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Hir-Login"
-version = "0.2.58"
+version = "0.2.59"
 dependencies = [
  "ab_glyph",
  "aes",
@@ -29,6 +29,7 @@ dependencies = [
  "postgres",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha1 0.10.6",
@@ -44,11 +45,13 @@ dependencies = [
  "tauri-plugin-updater",
  "tiny-skia",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tower",
  "url",
  "uuid",
  "wasmtime",
+ "webpki-roots",
  "windows-sys 0.59.0",
  "wreq",
  "wreq-util",
