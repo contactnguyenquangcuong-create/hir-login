@@ -681,12 +681,25 @@ pub(crate) fn fit_window_to(payload: &mut serde_json::Map<String, Value>, real_w
 }
 
 #[tauri::command]
-fn profile_save(
+async fn profile_save(
     window: tauri::WebviewWindow,
     payload: Value,
 ) -> Result<profile::ProfileMeta, String> {
+    let is_existing = payload
+        .get("_meta")
+        .and_then(|m| m.get("id"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
     // UI saves enrich new profiles; the API persists verbatim.
-    save_profile_core(Some(&window), payload, true)
+    let meta = save_profile_core(Some(&window), payload, true)?;
+    // Immediately push edits of existing team profiles so opening right after saving
+    // never races the background sync loop — and surface 403 permission errors at once.
+    if is_existing {
+        cloud_sync::push_edited_now(&meta.id)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(meta)
 }
 
 /// Enrich a new profile in place: platform_version, hardware, screen clamp.
@@ -2381,7 +2394,7 @@ fn profile_bulk_android_to_desktop(ids: Vec<String>, os: String) -> Result<Vec<B
 /// Preserves logins/cookies (`user-data/<id>`), name, notes, folder, proxy, color, pin, and
 /// extensions; only replaces the fingerprint & hardware block.
 #[tauri::command]
-fn profile_switch_os(ids: Vec<String>, os: String) -> Result<Vec<BulkCreateItem>, String> {
+async fn profile_switch_os(ids: Vec<String>, os: String) -> Result<Vec<BulkCreateItem>, String> {
     let trimmed = os.trim().to_lowercase();
     let want_os: Option<&'static str> = if trimmed.is_empty() || trimmed == "auto" {
         None
@@ -2442,7 +2455,14 @@ fn profile_switch_os(ids: Vec<String>, os: String) -> Result<Vec<BulkCreateItem>
             stored.meta.android_media = false;
         }
         match profile::save_raw(&mut stored) {
-            Ok(()) => out.push(BulkCreateItem { index: idx, ok: true, id: Some(id), error: None }),
+            Ok(()) => {
+                // Push immediately so opening right after switching OS never pulls the old OS back,
+                // and any 403 permission denial on a member account is reported immediately.
+                match cloud_sync::push_edited_now(&id).await {
+                    Ok(_) => out.push(BulkCreateItem { index: idx, ok: true, id: Some(id), error: None }),
+                    Err(e) => out.push(fail(&format!("{e:#}"))),
+                }
+            }
             Err(e) => out.push(fail(&e.to_string())),
         }
     }

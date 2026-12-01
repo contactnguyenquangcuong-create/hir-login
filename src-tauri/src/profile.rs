@@ -564,6 +564,7 @@ pub(crate) fn now_ms() -> u64 {
 
 fn save_raw_locked_with(stored: &mut StoredProfile, stamp_changes: bool) -> Result<()> {
     let is_new = stored.meta.id.is_empty();
+    let mut config_edited = is_new;
     if is_new {
         stored.meta.id = uuid::Uuid::new_v4().to_string();
     }
@@ -576,7 +577,7 @@ fn save_raw_locked_with(stored: &mut StoredProfile, stamp_changes: bool) -> Resu
             }
             stored.meta.pinned = existing.meta.pinned;
             if stored.meta.folder.is_empty() {
-                stored.meta.folder = existing.meta.folder;
+                stored.meta.folder = existing.meta.folder.clone();
             }
             // The editor's form does not carry the stamp: keep it unless the save is the change.
             if stored.meta.proxy_at == 0 {
@@ -599,6 +600,14 @@ fn save_raw_locked_with(stored: &mut StoredProfile, stamp_changes: bool) -> Resu
             // proxy bind / folder move) carries the existing counter through.
             if stored.meta.total_runtime_ms == 0 {
                 stored.meta.total_runtime_ms = existing.meta.total_runtime_ms;
+            }
+            if stored.config != existing.config
+                || stored.meta.gpu_preset_id != existing.meta.gpu_preset_id
+                || stored.meta.color != existing.meta.color
+                || stored.meta.android_media != existing.meta.android_media
+                || stored.meta.folder != existing.meta.folder
+            {
+                config_edited = true;
             }
             // Only a change to the profile's own content moves the counter.
             // Launching a profile writes last_launched_at, and closing it
@@ -625,8 +634,13 @@ fn save_raw_locked_with(stored: &mut StoredProfile, stamp_changes: bool) -> Resu
     let path = path_for(&stored.meta.id)?;
     let body = serde_json::to_string_pretty(stored)?;
     write_atomic(&path, body.as_bytes())?;
-    // A change made here (edit, pin, folder, colour) should reach the team now.
-    crate::cloud_sync::kick();
+    // A change made here (OS switch, edit, pin, folder, colour) must reach the team
+    // and must NEVER be clobbered by a stale server bundle if opened before sync_round runs.
+    if stamp_changes && config_edited {
+        crate::cloud_sync::note_local_edit(&stored.meta.id);
+    } else if stamp_changes {
+        crate::cloud_sync::kick();
+    }
     Ok(())
 }
 

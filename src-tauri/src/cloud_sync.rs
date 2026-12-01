@@ -294,6 +294,11 @@ struct SyncState {
     /// so the next open must not pull the server's older copy over it.
     #[serde(default)]
     pending: std::collections::HashSet<String>,
+    /// Profiles whose configuration/OS was edited locally on this machine and
+    /// has not yet been uploaded to the team server. `checkout` pushes these
+    /// edits instead of letting the server's stale bundle overwrite them.
+    #[serde(default)]
+    edited: std::collections::HashSet<String>,
     /// Proxies that arrived with a team profile (their logins travel inside the bundle). Removed
     /// with the profiles when this machine leaves the team or is removed from it.
     #[serde(default)]
@@ -353,6 +358,71 @@ fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Marks `id` as having a local configuration/OS edit that must be pushed to
+/// the team server (and never clobbered by a stale server bundle on open).
+pub fn note_local_edit(id: &str) {
+    update_state(|st| {
+        st.edited.insert(id.to_string());
+    });
+    kick();
+}
+
+fn is_permission_denied(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}");
+    s.contains("permission denied:") || s.contains("403")
+}
+
+/// Immediately uploads a locally edited profile to the team server (used right
+/// after OS switch / editor save so opening it a second later never races the
+/// background sync loop). Returns:
+/// - `Ok(true)` if uploaded to the server
+/// - `Ok(false)` if Team Sync is off, personal profile, locked elsewhere, or server offline
+/// - `Err(...)` if the server explicitly rejected the edit for lack of permission (403),
+///   after restoring the server's authoritative copy locally so the UI stays honest.
+pub async fn push_edited_now(id: &str) -> Result<bool> {
+    let Some((cfg, base, token)) = active_config()? else {
+        update_state(|st| { st.edited.remove(id); });
+        return Ok(false);
+    };
+    if stays_personal(&base, &token, id).await {
+        update_state(|st| { st.edited.remove(id); });
+        return Ok(false);
+    }
+    if crate::process::Tracker::shared().is_running(id) {
+        return Ok(false);
+    }
+    let _busy = begin_wait(id, "push").await;
+    let holder = device_name(&cfg);
+    match push_profile(&base, &token, &holder, id).await {
+        Ok(true) => {
+            update_state(|st| {
+                st.edited.remove(id);
+                st.pending.remove(id);
+            });
+            mark_synced(id).await;
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        Ok(false) => Ok(false),
+        Err(e) if is_permission_denied(&e) => {
+            slog!("push_edited_now {id}: rejected by server ({e:#}) — reverting to team copy");
+            update_state(|st| { st.edited.remove(id); });
+            let _ = pull_profile(&base, &token, id).await;
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("Tài khoản của bạn không có quyền sửa cấu hình / đổi hệ điều hành profile của nhóm (chỉ Quản trị hoặc Quản lý nhóm mới đổi được).");
+        }
+        Err(e) if server_unreachable(&e) => {
+            note_server_down();
+            slog!("push_edited_now {id}: server unreachable ({e:#}) — kept locally, will sync when back");
+            Ok(false)
+        }
+        Err(e) => {
+            slog!("push_edited_now {id}: deferred ({e:#})");
+            Ok(false)
+        }
+    }
 }
 
 /// Records that this machine now matches what the server holds for `id`.
@@ -1951,6 +2021,8 @@ pub async fn checkout(profile_id: &str) -> Result<()> {
     // machine even when it cannot push its own version back.
     let state = load_state();
     let keep_session = state.pending.contains(profile_id);
+    let has_local_edit = state.edited.contains(profile_id);
+    let known_remote = state.items.get(profile_id).map(|k| k.remote.clone());
     if keep_session {
         slog!("{profile_id}: last close was not saved to the server — keeping this machine's session");
     }
@@ -1962,7 +2034,7 @@ pub async fn checkout(profile_id: &str) -> Result<()> {
         .items
         .get(profile_id)
         .filter(|k| {
-            if keep_session || k.at_ms == 0 || k.fmt != SYNC_FMT {
+            if keep_session || has_local_edit || k.at_ms == 0 || k.fmt != SYNC_FMT {
                 return false;
             }
             let newest = local_data_time_ms(profile_id);
@@ -2016,6 +2088,119 @@ pub async fn checkout(profile_id: &str) -> Result<()> {
 
     let bundle = bundle_res.context("download profile bundle")?;
     let status = bundle.status();
+
+    // If this machine explicitly edited the profile's config/OS (e.g. switched Windows -> Android)
+    // and the user clicked Start before the background sync uploaded it, push the local edit now
+    // under the lock we already hold instead of letting the server's older bundle overwrite it!
+    if has_local_edit {
+        let server_unchanged = status.as_u16() == 404
+            || lock_version.is_none()
+            || lock_version == known_remote;
+        let saved_local = if !server_unchanged && status.is_success() {
+            crate::profile::load_raw(profile_id).ok()
+        } else {
+            None
+        };
+        if !server_unchanged && status.is_success() {
+            // Another machine uploaded a newer session after we last synced: bring down its fresh
+            // cookies/session first, then re-apply our local config/OS edit on top.
+            let bytes = bundle.bytes().await.context("read bundle body")?;
+            let id_owned = profile_id.to_string();
+            let applied = tokio::task::spawn_blocking(move || apply_bundle_with(&id_owned, &bytes, keep_session))
+                .await
+                .map_err(|e| anyhow::anyhow!("apply task failed: {e}"))
+                .and_then(|r| r);
+            if let Err(e) = applied {
+                let _ = unlock(&base, &token, profile_id, &holder).await;
+                return Err(e.context("apply downloaded bundle"));
+            }
+            if let Some(edited_local) = saved_local {
+                if let Ok(mut merged) = crate::profile::load_raw(profile_id) {
+                    merged.config = edited_local.config;
+                    merged.meta.gpu_preset_id = edited_local.meta.gpu_preset_id;
+                    merged.meta.android_media = edited_local.meta.android_media;
+                    merged.meta.color = edited_local.meta.color;
+                    let _ = crate::profile::save_raw_exact(&mut merged);
+                }
+            }
+        }
+        // Upload our locally edited bundle using the lock we already hold.
+        let id_owned = profile_id.to_string();
+        let built = tokio::task::spawn_blocking(move || build_bundle(&id_owned))
+            .await
+            .map_err(|e| anyhow::anyhow!("zip task failed: {e}"))
+            .and_then(|r| r);
+        match built {
+            Ok(up_bytes) => {
+                let put = c
+                    .put(format!("{base}/profiles/{profile_id}/bundle"))
+                    .bearer_auth(&token)
+                    .header("X-Sync-Holder", &holder)
+                    .body(up_bytes)
+                    .send()
+                    .await;
+                match put {
+                    Ok(r) if r.status().is_success() => {
+                        let new_ver = r
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v.get("updatedAt").and_then(|x| x.as_str().map(String::from)))
+                            .filter(|s| !s.is_empty());
+                        let has_new_ver = new_ver.is_some();
+                        update_state(|st| {
+                            st.edited.remove(profile_id);
+                            if let Some(v) = new_ver {
+                                st.items.insert(
+                                    profile_id.to_string(),
+                                    StateItem { remote: v, at: unix_now(), at_ms: unix_now_ms(), proxy: proxy_signature(profile_id), fmt: SYNC_FMT },
+                                );
+                            }
+                            st.pending.insert(profile_id.to_string());
+                        });
+                        if !has_new_ver {
+                            let id = profile_id.to_string();
+                            tokio::spawn(async move { mark_synced(&id).await });
+                        }
+                        slog!("{profile_id}: pushed local settings/OS edit to server before open ({} ms)", started.elapsed().as_millis());
+                        return Ok(());
+                    }
+                    Ok(r) if r.status().as_u16() == 403 => {
+                        let err = denied(r, "upload").await;
+                        slog!("{profile_id}: local settings edit refused by server ({err:#}) — taking team copy");
+                        update_state(|st| { st.edited.remove(profile_id); });
+                        tell_ui("sync:edit-denied", profile_id);
+                        // Re-fetch authoritative bundle from server and apply it below.
+                        if let Ok(fresh) = c.get(format!("{base}/profiles/{profile_id}/bundle")).bearer_auth(&token).send().await {
+                            if fresh.status().is_success() {
+                                if let Ok(bytes) = fresh.bytes().await {
+                                    let id_owned = profile_id.to_string();
+                                    let _ = tokio::task::spawn_blocking(move || apply_bundle_with(&id_owned, &bytes, keep_session)).await;
+                                }
+                            }
+                        }
+                        update_state(|st| { st.pending.insert(profile_id.to_string()); });
+                        return Ok(());
+                    }
+                    Ok(r) => {
+                        slog!("{profile_id}: could not push local edit before open (HTTP {}) — opening with local edit", r.status());
+                        update_state(|st| { st.pending.insert(profile_id.to_string()); });
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        slog!("{profile_id}: could not push local edit before open ({e}) — opening with local edit");
+                        update_state(|st| { st.pending.insert(profile_id.to_string()); });
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) => {
+                slog!("{profile_id}: could not zip local edit before open ({e:#}) — opening with local edit");
+                update_state(|st| { st.pending.insert(profile_id.to_string()); });
+                return Ok(());
+            }
+        }
+    }
 
     if status.as_u16() == 304 {
         slog!("{profile_id}: opened here in {} ms — already up to date with the server, nothing downloaded", started.elapsed().as_millis());
@@ -2752,6 +2937,7 @@ fn lost_access(id: &str) {
     update_state(|st| {
         st.items.remove(id);
         st.pending.remove(id);
+        st.edited.remove(id);
         st.pulled.remove(id);
     });
     GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -2840,14 +3026,14 @@ async fn pull_profile(base: &str, token: &str, id: &str) -> Result<bool> {
     Ok(applied)
 }
 
-fn local_edit_time(id: &str) -> u64 {
+fn local_edit_time_ms(id: &str) -> u64 {
     store::profiles_dir()
         .ok()
         .map(|d| d.join(format!("{id}.json")))
         .and_then(|p| fs::metadata(p).ok())
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -2982,28 +3168,40 @@ pub async fn sync_round() -> Result<usize> {
 
         // A profile whose last close never reached the server holds the newer
         // copy (a fresh login): send it up rather than pulling the older one over it.
-        // The state this round started from can be older than a close that has finished saving
-        // since (a close marks the profile before uploading and clears the mark after), which
-        // sent the profile up a second time and logged "its last close was not saved": look again.
+        // The same applies to an explicit local settings/OS edit (`state.edited`).
         let unsaved = state.pending.contains(id) && load_state().pending.contains(id);
-        if !unsaved && r.updated_at.as_deref().is_some_and(|u| u != known.remote) {
+        let locally_edited = state.edited.contains(id) && load_state().edited.contains(id);
+        let known_at_ms = if known.at_ms > 0 { known.at_ms } else { known.at.saturating_mul(1000) };
+        if !unsaved && !locally_edited && r.updated_at.as_deref().is_some_and(|u| u != known.remote) {
             slog!("round: {id} changed on the server (by {}, {} → {}) — taking it", r.updated_by.as_deref().unwrap_or("?"), known.remote, r.updated_at.as_deref().unwrap_or("?"));
             match pull_profile(&base, &token, id).await {
                 Ok(true) => { changed += 1; touched.push(id.to_string()); }
                 Ok(false) => {}
                 Err(e) => slog!("update {id}: {e:#}"),
             }
-        } else if unsaved || local_edit_time(id) > known.at || proxy_signature(id) != known.proxy {
-            let why = if unsaved { "its last close was not saved" } else if proxy_signature(id) != known.proxy { "its proxy changed here" } else { "its settings were edited here" };
+        } else if unsaved || locally_edited || local_edit_time_ms(id) > known_at_ms || proxy_signature(id) != known.proxy {
+            let why = if unsaved { "its last close was not saved" } else if locally_edited { "its OS/settings were edited here" } else if proxy_signature(id) != known.proxy { "its proxy changed here" } else { "its settings were edited here" };
             slog!("round: sending {id} to the server — {why}");
+            drop(_guard);
+            let Some(_push_guard) = try_begin(id, "push") else { continue };
             match push_profile(&base, &token, &holder, id).await {
                 Ok(true) => {
                     touched.push(id.to_string());
-                    if unsaved {
-                        update_state(|st| { st.pending.remove(id); });
-                    }
+                    update_state(|st| {
+                        if unsaved { st.pending.remove(id); }
+                        st.edited.remove(id);
+                    });
                 }
                 Ok(false) => {}
+                Err(e) if is_permission_denied(&e) => {
+                    slog!("push {id}: refused ({e:#}) — reverting to team copy");
+                    update_state(|st| { st.edited.remove(id); });
+                    tell_ui("sync:edit-denied", id);
+                    if let Ok(true) = pull_profile(&base, &token, id).await {
+                        changed += 1;
+                        touched.push(id.to_string());
+                    }
+                }
                 Err(e) => slog!("push {id}: {e:#}"),
             }
         }
@@ -5398,5 +5596,46 @@ mod tests {
         assert_eq!(archive.len(), 2);
         assert_eq!(archive.by_name("user-data/Default/Preferences").unwrap().compression(), zip::CompressionMethod::Deflated);
         assert_eq!(archive.by_name("user-data/Default/Local Storage/leveldb/000001.ldb").unwrap().compression(), zip::CompressionMethod::Stored);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_os_edit_is_pushed_and_survives_immediate_checkout() {
+        with_synced_profile(|base, token, _cookies| async move {
+            // Baseline: synced profile on the server starts as Windows.
+            checkout("sess-1").await.expect("initial open");
+            checkin("sess-1").await.expect("initial close");
+            let before = crate::profile::load_raw("sess-1").unwrap();
+            assert!(!crate::profile::claims_mobile(&before.config));
+
+            // User switches the profile to Android locally and IMMEDIATELY clicks Start
+            // (before any background sync_round runs): checkout must push the Android edit
+            // instead of pulling the server's stale Windows bundle over it.
+            let mut edited = before.clone();
+            edited.config.insert(
+                "navigator".into(),
+                serde_json::json!({
+                    "platform": "Android",
+                    "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36"
+                }),
+            );
+            edited.config.insert("client_hints".into(), serde_json::json!({ "mobile": true }));
+            edited.meta.gpu_preset_id = Some("android-anyreal-note56-x".into());
+            crate::profile::save_raw(&mut edited).unwrap();
+            assert!(load_state().edited.contains("sess-1"));
+
+            checkout("sess-1").await.expect("open right after OS switch");
+            let after = crate::profile::load_raw("sess-1").unwrap();
+            assert!(crate::profile::claims_mobile(&after.config), "Android edit was overwritten by server's stale Windows copy");
+            assert_eq!(after.meta.gpu_preset_id.as_deref(), Some("android-anyreal-note56-x"));
+            assert!(!load_state().edited.contains("sess-1"));
+
+            // Server bundle itself now carries Android too.
+            let resp = client().get(format!("{base}/profiles/sess-1/bundle")).bearer_auth(&token).send().await.unwrap();
+            let bytes = resp.bytes().await.unwrap();
+            let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let mut pj = String::new();
+            std::io::Read::read_to_string(&mut z.by_name("profile.json").unwrap(), &mut pj).unwrap();
+            assert!(pj.contains("android-anyreal-note56-x"), "server bundle did not receive Android edit: {pj}");
+        }).await;
     }
 }

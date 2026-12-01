@@ -924,6 +924,7 @@ async fn put_bundle(
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error":e}))).into_response();
         }
     };
+    let mut uploaded_ver = String::new();
     let done: Result<(), Response> = (|| {
         let _g = store_lock();
         let mut locks = load_json(&locks_path, json!({}));
@@ -933,6 +934,7 @@ async fn put_bundle(
         // ISO 8601 UTC, to the millisecond and strictly after this profile's previous version.
         let prev_ms = meta.get(&id).and_then(|m| m.get("verMs")).and_then(|v| v.as_u64()).unwrap_or(0);
         let (now_iso, ver_ms) = next_version(prev_ms);
+        uploaded_ver = now_iso.clone();
         meta.insert(id.clone(), json!({"updatedAt": now_iso, "verMs": ver_ms, "updatedBy": holder, "sizeBytes": stored_size, "folder": new_folder, "sig": new_sig, "sig_np": new_sig_np}));
         let _ = save_meta(&meta);
         // refresh lock TTL
@@ -952,7 +954,7 @@ async fn put_bundle(
         return r;
     }
     publish_event(&id);
-    Json(json!({"ok": true, "sizeBytes": body.len()})).into_response()
+    Json(json!({"ok": true, "sizeBytes": body.len(), "updatedAt": uploaded_ver})).into_response()
 }
 
 /// Puts a fully written file in place of `to`. On Windows a file someone is reading at that moment

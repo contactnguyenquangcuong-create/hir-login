@@ -137,6 +137,13 @@ export function startTeamRole() {
       e.payload.error,
     );
   });
+  // A member (use-only access) tried to change a team profile's OS/settings and the server refused.
+  void listen<{ id: string; name: string }>("sync:edit-denied", (e) => {
+    useToastStore.getState().push(
+      "err",
+      `Tài khoản Thành viên không có quyền đổi cấu hình/hệ điều hành của profile "${e.payload.name}" — bản trên máy chủ được giữ nguyên. Cần đổi từ máy Quản trị hoặc Quản lý nhóm.`,
+    );
+  });
 }
 
 /** Members cannot add, change or delete anything. Fails closed: once a team is
