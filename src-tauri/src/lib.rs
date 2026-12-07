@@ -1755,7 +1755,7 @@ struct BulkRow {
     /// scheme prefix of its own.
     #[serde(default)]
     kind: String,
-    /// "Windows" | "macOS" | "Linux" — blank means "pick any".
+    /// "Windows" | "macOS" | "Linux" | "Android" — blank means "pick any desktop OS".
     #[serde(default)]
     os: String,
     /// Cookies to load into the new profile (any shape `cookies::parse_any`
@@ -1939,6 +1939,7 @@ fn apply_fixed_fingerprint_fields(
         }
     }
     if let Some((w, h)) = resolution {
+        let is_mobile = profile::claims_mobile(payload);
         if let Some(screen) = payload.get_mut("screen").and_then(|v| v.as_object_mut()) {
             let tpl_w = screen.get("width").and_then(|v| v.as_u64()).unwrap_or(w as u64);
             let tpl_h = screen.get("height").and_then(|v| v.as_u64()).unwrap_or(h as u64);
@@ -1950,6 +1951,17 @@ fn apply_fixed_fingerprint_fields(
             screen.insert("height".into(), Value::from(h));
             screen.insert("avail_width".into(), Value::from((w as u64).saturating_sub(inset_w).max(1)));
             screen.insert("avail_height".into(), Value::from((h as u64).saturating_sub(inset_h).max(1)));
+        }
+        if is_mobile {
+            if let Some(win) = payload.get_mut("window").and_then(|v| v.as_object_mut()) {
+                let outer_h = win.get("outer_height").and_then(|v| v.as_u64()).unwrap_or(h as u64);
+                let inner_h = win.get("inner_height").and_then(|v| v.as_u64()).unwrap_or(outer_h);
+                let chrome_h = outer_h.saturating_sub(inner_h);
+                win.insert("outer_width".into(), Value::from(w));
+                win.insert("inner_width".into(), Value::from(w));
+                win.insert("outer_height".into(), Value::from(h));
+                win.insert("inner_height".into(), Value::from((h as u64).saturating_sub(chrome_h).max(1)));
+            }
         }
     }
 }
@@ -1968,8 +1980,8 @@ fn derive_languages_array(loc: &str) -> Vec<String> {
     vec![loc.to_string(), base.to_string(), "en-US".into(), "en".into()]
 }
 
-/// The OS column of a bulk sheet: blank = automatic (Ok(None)); otherwise the
-/// canonical platform name a library fingerprint carries.
+/// The OS column of a bulk sheet: blank = automatic desktop (Ok(None));
+/// otherwise the canonical platform name a library fingerprint carries.
 fn parse_bulk_os(s: &str) -> Result<Option<&'static str>, ()> {
     let t = s.trim().to_lowercase();
     if t.is_empty() || t == "auto" || t == "tự động" || t == "tu dong" {
@@ -1977,6 +1989,9 @@ fn parse_bulk_os(s: &str) -> Result<Option<&'static str>, ()> {
     }
     if t.starts_with("win") { return Ok(Some("Windows")); }
     if t.starts_with("mac") || t == "osx" || t == "os x" || t == "darwin" { return Ok(Some("macOS")); }
+    if t.starts_with("android") || t == "mobile" || t == "phone" || t == "điện thoại" || t == "dien thoai" {
+        return Ok(Some("Android"));
+    }
     if t.starts_with("linux") { return Ok(Some("Linux")); }
     Err(())
 }
@@ -2322,7 +2337,7 @@ fn bulk_rows_from_table(rows: Vec<Vec<String>>) -> Vec<BulkParseRow> {
         } else if !color.is_empty() && !is_valid_hex_color(&color) && !is_valid_hex_color(&format!("#{color}")) {
             err = Some("color phải dạng #rrggbb".into());
         } else if parse_bulk_os(&os).is_err() {
-            err = Some("hệ điều hành chỉ nhận Windows / macOS / Linux (để trống = tự động)".into());
+            err = Some("hệ điều hành chỉ nhận Windows / macOS / Linux / Android (để trống = tự động máy tính)".into());
         } else if parse_bulk_number(&ram).is_err() {
             err = Some("RAM phải là một số (GB), để trống = tự động".into());
         } else if parse_bulk_number(&cores).is_err() {
@@ -2359,13 +2374,14 @@ fn bulk_rows_from_table(rows: Vec<Vec<String>>) -> Vec<BulkParseRow> {
     out
 }
 
-/// A ready-to-fill Excel sheet: header row (with the folder column), two example rows.
+/// A ready-to-fill Excel sheet: header row (with the folder column), three example rows.
 fn build_bulk_template_xlsx() -> Result<Vec<u8>, String> {
     use std::io::Write;
-    let rows: [[&str; 14]; 3] = [
+    let rows: [[&str; 14]; 4] = [
         ["Tên", "Thư mục", "Ghi chú", "Proxy", "Loại proxy", "Màu", "Hệ điều hành", "Cookie", "RAM", "Nhân", "Múi giờ", "Ngôn ngữ", "Độ phân giải", "User-Agent"],
         ["FB 01", "Shop A", "Nick chạy quảng cáo", "1.2.3.4:1080:user:pass", "socks5", "#8b5cf6", "Windows", "", "", "", "", "", "", ""],
         ["FB 02", "Shop B", "", "1.2.3.4:8080:user:pass", "http", "#22c55e", "macOS", "", "16", "8", "Asia/Ho_Chi_Minh", "vi-VN", "1920x1080", ""],
+        ["FB 03", "Shop C", "Nick điện thoại", "", "", "#fb923c", "Android", "", "", "", "", "", "", ""],
     ];
     let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let mut sheet = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="1" width="18" customWidth="1"/><col min="2" max="2" width="18" customWidth="1"/><col min="3" max="3" width="28" customWidth="1"/><col min="4" max="4" width="38" customWidth="1"/><col min="5" max="5" width="14" customWidth="1"/><col min="6" max="6" width="12" customWidth="1"/><col min="7" max="7" width="16" customWidth="1"/><col min="8" max="8" width="40" customWidth="1"/><col min="9" max="9" width="10" customWidth="1"/><col min="10" max="10" width="10" customWidth="1"/><col min="11" max="11" width="18" customWidth="1"/><col min="12" max="12" width="12" customWidth="1"/><col min="13" max="13" width="14" customWidth="1"/><col min="14" max="14" width="40" customWidth="1"/></cols><sheetData>"#);
@@ -2431,12 +2447,18 @@ fn bulk_parse_file(path: String) -> Result<Vec<BulkParseRow>, String> {
     }
 }
 
+pub(crate) fn is_android_platform(platform: &str) -> bool {
+    let p = platform.to_ascii_lowercase();
+    p.starts_with("android") || p.starts_with("linux arm")
+}
+
 /// The library fingerprints a bulk operation may pick from. A named OS gets
-/// exactly that platform. Blank = automatic, but among desktop systems only:
-/// the library also holds phone fingerprints (Android), which a desktop team
-/// must never end up with by chance.
+/// that platform (Android matches both "Android" and "Linux arm*" entries).
+/// Blank = automatic, among desktop systems only so a desktop batch never
+/// receives a phone fingerprint by chance.
 fn fingerprint_candidates<'a>(fps: &'a [fingerprints::LibraryEntry], want_os: Option<&str>) -> Vec<&'a fingerprints::LibraryEntry> {
     match want_os {
+        Some("Android") => fps.iter().filter(|f| is_android_platform(&f.platform)).collect(),
         Some(os) => fps.iter().filter(|f| f.platform == os).collect(),
         None => {
             let desktop: Vec<_> = fps.iter().filter(|f| matches!(f.platform.as_str(), "Windows" | "macOS" | "Linux")).collect();
@@ -2463,7 +2485,10 @@ fn random_index(name: &str, idx: usize, len: usize) -> usize {
 /// anything else in `ids` is left exactly as it is.
 #[tauri::command]
 fn profile_bulk_android_to_desktop(ids: Vec<String>, os: String) -> Result<Vec<BulkCreateItem>, String> {
-    let want_os = parse_bulk_os(&os).map_err(|_| "hệ điều hành chỉ nhận Windows / macOS / Linux".to_string())?;
+    let want_os = match parse_bulk_os(&os) {
+        Ok(Some("Android")) | Err(()) => return Err("hệ điều hành chỉ nhận Windows / macOS / Linux".to_string()),
+        Ok(w) => w,
+    };
     let fps = fingerprints::list_all().map_err(|e| e.to_string())?;
     let candidates = fingerprint_candidates(&fps, want_os);
     if candidates.is_empty() { return Err(format!("thư viện chưa có fingerprint {}", want_os.unwrap_or("nào"))); }
@@ -2510,31 +2535,10 @@ fn profile_bulk_android_to_desktop(ids: Vec<String>, os: String) -> Result<Vec<B
 /// extensions; only replaces the fingerprint & hardware block.
 #[tauri::command]
 async fn profile_switch_os(ids: Vec<String>, os: String) -> Result<Vec<BulkCreateItem>, String> {
-    let trimmed = os.trim().to_lowercase();
-    let want_os: Option<&'static str> = if trimmed.is_empty() || trimmed == "auto" {
-        None
-    } else if trimmed.starts_with("win") {
-        Some("Windows")
-    } else if trimmed.starts_with("mac") || trimmed == "osx" || trimmed == "darwin" {
-        Some("macOS")
-    } else if trimmed.starts_with("android") || trimmed == "mobile" || trimmed == "phone" {
-        Some("Android")
-    } else if trimmed.starts_with("linux") {
-        Some("Linux")
-    } else {
-        return Err("hệ điều hành chỉ nhận Windows / macOS / Linux / Android".into());
-    };
+    let want_os = parse_bulk_os(&os)
+        .map_err(|_| "hệ điều hành chỉ nhận Windows / macOS / Linux / Android".to_string())?;
     let fps = fingerprints::list_all().map_err(|e| e.to_string())?;
-    let candidates: Vec<&fingerprints::LibraryEntry> = match want_os {
-        Some("Android") => fps
-            .iter()
-            .filter(|f| {
-                let p = f.platform.to_ascii_lowercase();
-                p.starts_with("android") || p.starts_with("linux arm")
-            })
-            .collect(),
-        other => fingerprint_candidates(&fps, other),
-    };
+    let candidates = fingerprint_candidates(&fps, want_os);
     if candidates.is_empty() {
         return Err(format!("thư viện chưa có fingerprint {}", want_os.unwrap_or("nào")));
     }
@@ -2639,7 +2643,7 @@ fn profile_bulk_create(rows: Vec<BulkRow>) -> Result<Vec<BulkCreateItem>, String
         let want_os = match parse_bulk_os(&r.os) {
             Ok(w) => w,
             Err(()) => {
-                out.push(BulkCreateItem { index: idx, ok: false, id: None, error: Some("hệ điều hành chỉ nhận Windows / macOS / Linux".into()) });
+                out.push(BulkCreateItem { index: idx, ok: false, id: None, error: Some("hệ điều hành chỉ nhận Windows / macOS / Linux / Android".into()) });
                 continue;
             }
         };
@@ -5417,13 +5421,14 @@ mod bulk_file_tests {
         std::fs::write(&path, build_bulk_template_xlsx().unwrap()).unwrap();
         let rows = parse_xlsx_rows(&path).expect("template parses");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!((rows[0].name.as_str(), rows[0].folder.as_str(), rows[0].color.as_str()), ("FB 01", "Shop A", "#8b5cf6"));
         assert_eq!(rows[0].kind, "socks5");
         assert_eq!(rows[1].notes, "");
         assert_eq!(rows[1].proxy, "1.2.3.4:8080:user:pass");
         assert_eq!(rows[1].kind, "http");
-        assert_eq!((rows[0].os.as_str(), rows[1].os.as_str()), ("Windows", "macOS"));
+        assert_eq!((rows[0].os.as_str(), rows[1].os.as_str(), rows[2].os.as_str()), ("Windows", "macOS", "Android"));
+        assert_eq!((rows[2].name.as_str(), rows[2].folder.as_str(), rows[2].color.as_str()), ("FB 03", "Shop C", "#fb923c"));
         assert_eq!((rows[0].ram.as_str(), rows[0].cores.as_str()), ("", ""));
         assert_eq!((rows[1].ram.as_str(), rows[1].cores.as_str()), ("16", "8"));
         assert_eq!((rows[0].timezone.as_str(), rows[0].language.as_str(), rows[0].resolution.as_str()), ("", "", ""));
@@ -5773,19 +5778,26 @@ mod bulk_file_tests {
         assert_eq!(parse_bulk_os("Mac"), Ok(Some("macOS")));
         assert_eq!(parse_bulk_os("OSX"), Ok(Some("macOS")));
         assert_eq!(parse_bulk_os("Linux"), Ok(Some("Linux")));
-        assert_eq!(parse_bulk_os("android"), Err(()));
+        assert_eq!(parse_bulk_os("android"), Ok(Some("Android")));
+        assert_eq!(parse_bulk_os("Android 14"), Ok(Some("Android")));
+        assert_eq!(parse_bulk_os("mobile"), Ok(Some("Android")));
+        assert_eq!(parse_bulk_os("phone"), Ok(Some("Android")));
+        assert_eq!(parse_bulk_os("điện thoại"), Ok(Some("Android")));
+        assert_eq!(parse_bulk_os("dien thoai"), Ok(Some("Android")));
         assert_eq!(parse_bulk_os("beos"), Err(()));
 
         let rows = bulk_rows_from_table(vec![
             vec!["Tên".into(), "Hệ điều hành".into()],
             vec!["A".into(), "mac".into()],
             vec!["B".into(), "".into()],
-            vec!["C".into(), "beos".into()],
+            vec!["C".into(), "android 15".into()],
+            vec!["D".into(), "beos".into()],
         ]);
         assert_eq!(rows[0].os, "macOS");
         assert_eq!(rows[1].os, "");
-        assert!(rows[0].error.is_none() && rows[1].error.is_none());
-        assert!(rows[2].error.as_deref().unwrap_or("").contains("hệ điều hành"));
+        assert_eq!(rows[2].os, "Android");
+        assert!(rows[0].error.is_none() && rows[1].error.is_none() && rows[2].error.is_none());
+        assert!(rows[3].error.as_deref().unwrap_or("").contains("hệ điều hành"));
     }
 
     /// The OS column picks a fingerprint of that platform; blank stays automatic.
@@ -5847,6 +5859,90 @@ mod bulk_file_tests {
         assert!(res[4].ok, "blank OS stays automatic: {summary:?}");
         let auto = seen.iter().find(|x| x.0 == "OS auto").expect("auto row created");
         assert!(["Windows", "macOS", "Linux"].contains(&auto.1.as_str()), "automatic never picks a phone: {}", auto.1);
+    }
+
+    #[test]
+    fn bulk_create_supports_android_and_preserves_mobile_screen() {
+        let _g = cloud_sync::TEST_ROOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("hir-bulk-android-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        store::set_data_root(Some(tmp.clone()));
+
+        let mk_entry = |id: &str, platform: &str| fingerprints::LibraryEntry {
+            id: id.into(),
+            label: id.into(),
+            platform: platform.into(),
+            chrome: String::new(),
+            gpu: String::new(),
+            tag_color: String::new(),
+            builtin: false,
+            payload: Value::Null,
+        };
+        let synthetic = vec![
+            mk_entry("win-1", "Windows"),
+            mk_entry("and-1", "Android"),
+            mk_entry("arm-1", "Linux armv8l"),
+        ];
+        let and_ids: Vec<&str> = fingerprint_candidates(&synthetic, Some("Android")).iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(and_ids, vec!["and-1", "arm-1"]);
+        let auto_ids: Vec<&str> = fingerprint_candidates(&synthetic, None).iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(auto_ids, vec!["win-1"]);
+
+        assert!(profile_bulk_android_to_desktop(vec![], "Android".into()).is_err());
+
+        let mk_row = |name: &str, os: &str, ram: &str, cores: &str, res: &str| BulkRow {
+            name: name.into(),
+            folder: "Mobile".into(),
+            notes: String::new(),
+            proxy: String::new(),
+            color: "#fb923c".into(),
+            kind: String::new(),
+            os: os.into(),
+            cookie: String::new(),
+            ram: ram.into(),
+            cores: cores.into(),
+            timezone: String::new(),
+            language: String::new(),
+            resolution: res.into(),
+            user_agent: String::new(),
+        };
+        let rows = vec![
+            mk_row("And 1", "Android", "", "", ""),
+            mk_row("And 2", "android 14", "16", "12", ""),
+            mk_row("And 3", "mobile", "", "", "412x915"),
+            mk_row("And 4", "điện thoại", "", "", ""),
+            mk_row("Auto Desktop", "", "", "", ""),
+        ];
+        let res = profile_bulk_create(rows).expect("bulk create");
+        for (i, item) in res.iter().enumerate() {
+            assert!(item.ok, "row {i} failed: {:?}", item.error);
+        }
+
+        for (i, item) in res[..4].iter().enumerate() {
+            let stored = profile::load_raw(item.id.as_ref().unwrap()).unwrap();
+            assert!(profile::claims_mobile(&stored.config), "row {i} must be mobile");
+            assert!(stored.meta.gpu_preset_id.is_some(), "row {i} missing gpu_preset_id");
+            let scr = stored.config.get("screen").and_then(|v| v.as_object()).expect("screen");
+            let w = scr.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+            let h = scr.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+            assert!(w > 0 && w < MIN_SCREEN.0 && h >= w, "row {i} expected portrait mobile screen, got {w}x{h}");
+            let plat = stored.config.get("navigator").and_then(|n| n.get("platform")).and_then(|v| v.as_str()).unwrap_or("");
+            assert!(is_android_platform(plat), "row {i} unexpected platform {plat:?}");
+        }
+
+        let custom = profile::load_raw(res[2].id.as_ref().unwrap()).unwrap();
+        assert_eq!(custom.config["screen"]["width"].as_u64(), Some(412));
+        assert_eq!(custom.config["screen"]["height"].as_u64(), Some(915));
+        if let Some(win) = custom.config.get("window").and_then(|v| v.as_object()) {
+            assert_eq!(win.get("outer_width").and_then(|v| v.as_u64()), Some(412));
+            assert_eq!(win.get("outer_height").and_then(|v| v.as_u64()), Some(915));
+        }
+
+        let desk = profile::load_raw(res[4].id.as_ref().unwrap()).unwrap();
+        assert!(!profile::claims_mobile(&desk.config), "blank OS must stay desktop");
+
+        store::set_data_root(None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

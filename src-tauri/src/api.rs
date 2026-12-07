@@ -1439,7 +1439,13 @@ fn random_fingerprint_for(platform: Option<&str>) -> Result<String, ApiError> {
     }
     let matching: Vec<crate::fingerprints::LibraryEntry> = all
         .iter()
-        .filter(|e| e.platform.eq_ignore_ascii_case(&want))
+        .filter(|e| {
+            if want.eq_ignore_ascii_case("Android") {
+                crate::is_android_platform(&e.platform)
+            } else {
+                e.platform.eq_ignore_ascii_case(&want)
+            }
+        })
         .cloned()
         .collect();
     let pool = if matching.is_empty() { all } else { matching };
